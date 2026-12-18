@@ -148,10 +148,28 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
                         let identity = Arc::new(key.identity());
                         drop(key);
                         let vault = data_dir.as_deref().map(|d| Vault::new(d, &identity));
+                        if vault.as_ref().is_some_and(Vault::exists) {
+                            ui.screen = Screen::Unlock { identity, input: Default::default(), error: None };
+                            continue;
+                        }
                         let chat = match Chat::open(identity.clone(), vault) {
                             Ok(chat) => chat,
                             Err(e) => {
                                 ui.screen = Screen::Login { input: Default::default(), error: Some(e.to_string()) };
+                                continue;
+                            }
+                        };
+                        let (tx, rx) = mpsc::channel(1024);
+                        net::spawn(cfg.clone(), identity, rx, event_tx.clone());
+                        outbox = Some(tx);
+                        ui.screen = Screen::Chat(Box::new(chat));
+                    }
+                    Action::Unlock(identity, passphrase) => {
+                        let vault = data_dir.as_deref().map(|d| Vault::new(d, &identity));
+                        let chat = match Chat::unlock(identity.clone(), vault, &passphrase) {
+                            Ok(chat) => chat,
+                            Err(e) => {
+                                ui.screen = Screen::Unlock { identity, input: Default::default(), error: Some(e.to_string()) };
                                 continue;
                             }
                         };

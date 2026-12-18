@@ -1,6 +1,6 @@
 //! Terminal screens: drawing and key handling.
 
-use crate::account::AccountKey;
+use crate::account::{AccountKey, Identity};
 use crate::app::{CallState, Chat, LineKind, Status, MAX_MESSAGE_CHARS};
 use crate::voice::audio::Recorder;
 use crate::voice::codec::{encode_clip, MAX_CLIP_MS};
@@ -13,6 +13,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
+use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -35,7 +36,18 @@ pub enum Screen {
         input: Zeroizing<String>,
         error: Option<String>,
     },
+    Unlock {
+        identity: Arc<Identity>,
+        input: Zeroizing<String>,
+        error: Option<String>,
+    },
     Chat(Box<Chat>),
+}
+
+pub struct Prompt {
+    input: Zeroizing<String>,
+    first: Option<Zeroizing<String>>,
+    error: Option<String>,
 }
 
 pub struct Ui {
@@ -44,12 +56,14 @@ pub struct Ui {
     pub scroll: usize,
     pub relay: String,
     pub recording: Option<(Recorder, Instant)>,
+    pub prompt: Option<Prompt>,
 }
 
 pub enum Action {
     None,
     Quit,
     Login(AccountKey),
+    Unlock(Arc<Identity>, Zeroizing<String>),
 }
 
 impl Ui {
@@ -60,6 +74,7 @@ impl Ui {
             scroll: 0,
             relay,
             recording: None,
+            prompt: None,
         }
     }
 
@@ -109,7 +124,12 @@ impl Ui {
     fn paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         match &mut self.screen {
-            Screen::Login { input, .. } => input.push_str(&clean),
+            Screen::Login { input, .. } | Screen::Unlock { input, .. } => input.push_str(&clean),
+            Screen::Chat(_) if self.prompt.is_some() => {
+                if let Some(p) = &mut self.prompt {
+                    p.input.push_str(&clean);
+                }
+            }
             Screen::NewKey { typed, .. } => typed.push_str(&clean),
             Screen::Chat(_) => {
                 let room = MAX_MESSAGE_CHARS.saturating_sub(self.input.chars().count());
@@ -183,6 +203,45 @@ impl Ui {
                 },
                 _ => {}
             },
+            Screen::Unlock {
+                identity, input, ..
+            } => match key.code {
+                KeyCode::Esc => self.screen = Screen::Welcome { selected: 1 },
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Enter => {
+                    return Action::Unlock(identity.clone(), std::mem::take(input));
+                }
+                _ => {}
+            },
+            Screen::Chat(chat) if self.prompt.is_some() => {
+                let prompt = self.prompt.as_mut().expect("checked above");
+                match key.code {
+                    KeyCode::Esc => self.prompt = None,
+                    KeyCode::Backspace => {
+                        prompt.input.pop();
+                    }
+                    KeyCode::Char(c) => prompt.input.push(c),
+                    KeyCode::Enter => match prompt.first.take() {
+                        None => {
+                            prompt.first = Some(std::mem::take(&mut prompt.input));
+                            prompt.error = None;
+                        }
+                        Some(first) if *first == *prompt.input => {
+                            chat.change_passphrase(&first);
+                            self.prompt = None;
+                        }
+                        Some(_) => {
+                            prompt.input.clear();
+                            prompt.error =
+                                Some("They didn't match. Type the new passphrase again.".into());
+                        }
+                    },
+                    _ => {}
+                }
+            }
             Screen::Chat(_)
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.code == KeyCode::Char('r') =>
@@ -196,7 +255,19 @@ impl Ui {
                 KeyCode::Enter => {
                     let text = std::mem::take(&mut self.input);
                     chat.notice = None;
-                    chat.submit(&text);
+                    if text.trim() == "/passphrase" {
+                        if chat.ephemeral() {
+                            chat.notice = Some("There's no vault in ephemeral mode.".into());
+                        } else {
+                            self.prompt = Some(Prompt {
+                                input: Zeroizing::new(String::new()),
+                                first: None,
+                                error: None,
+                            });
+                        }
+                    } else {
+                        chat.submit(&text);
+                    }
                     self.scroll = 0;
                 }
                 KeyCode::Backspace => {
@@ -233,7 +304,13 @@ impl Ui {
             Screen::Welcome { selected } => self.draw_welcome(f, *selected),
             Screen::NewKey { key, typed, error } => draw_new_key(f, key, typed, error.as_deref()),
             Screen::Login { input, error } => draw_login(f, input, error.as_deref()),
-            Screen::Chat(chat) => self.draw_chat(f, chat),
+            Screen::Unlock { input, error, .. } => draw_unlock(f, input, error.as_deref()),
+            Screen::Chat(chat) => {
+                self.draw_chat(f, chat);
+                if let Some(p) = &self.prompt {
+                    draw_prompt(f, p);
+                }
+            }
         }
     }
 
@@ -566,6 +643,83 @@ fn draw_login(f: &mut Frame, input: &str, error: Option<&str>) {
     lines.push(Line::default());
     lines.push(hint("Enter log in · Esc back"));
     f.render_widget(Paragraph::new(lines).block(frame_block(" Log in ")), area);
+}
+
+fn draw_unlock(f: &mut Frame, input: &str, error: Option<&str>) {
+    let area = centered(f.area(), 70, 13);
+    f.render_widget(Clear, area);
+    let masked = "•".repeat(input.chars().count().min(60));
+    let mut lines = vec![
+        Line::default(),
+        brand(),
+        Line::default(),
+        Line::from("Vault passphrase").alignment(Alignment::Center),
+        Line::from(Span::styled(
+            "Press Enter if you didn't set one.",
+            Style::new().fg(MUTED),
+        ))
+        .alignment(Alignment::Center),
+        Line::default(),
+        Line::from(Span::styled(
+            if masked.is_empty() {
+                "…".to_string()
+            } else {
+                masked
+            },
+            Style::new().fg(ACCENT),
+        ))
+        .alignment(Alignment::Center),
+    ];
+    if let Some(e) = error {
+        lines.push(
+            Line::from(Span::styled(e, Style::new().fg(DANGER))).alignment(Alignment::Center),
+        );
+    }
+    lines.push(Line::default());
+    lines.push(hint("Enter unlock · Esc back"));
+    f.render_widget(Paragraph::new(lines).block(frame_block(" Unlock ")), area);
+}
+
+fn draw_prompt(f: &mut Frame, p: &Prompt) {
+    let area = centered(f.area(), 66, 11);
+    f.render_widget(Clear, area);
+    let ask = if p.first.is_none() {
+        "New vault passphrase (leave empty to remove it)"
+    } else {
+        "Type it again to confirm"
+    };
+    let masked = "•".repeat(p.input.chars().count().min(60));
+    let mut lines = vec![
+        Line::default(),
+        Line::from(ask).alignment(Alignment::Center),
+        Line::from(Span::styled(
+            "It's needed with your account key on this machine. It can't be recovered.",
+            Style::new().fg(MUTED),
+        ))
+        .alignment(Alignment::Center),
+        Line::default(),
+        Line::from(Span::styled(
+            if masked.is_empty() {
+                "…".to_string()
+            } else {
+                masked
+            },
+            Style::new().fg(ACCENT),
+        ))
+        .alignment(Alignment::Center),
+    ];
+    if let Some(e) = &p.error {
+        lines.push(
+            Line::from(Span::styled(e.as_str(), Style::new().fg(DANGER)))
+                .alignment(Alignment::Center),
+        );
+    }
+    lines.push(Line::default());
+    lines.push(hint("Enter continue · Esc cancel"));
+    f.render_widget(
+        Paragraph::new(lines).block(frame_block(" Passphrase ")),
+        area,
+    );
 }
 
 fn top_bar(chat: &Chat) -> Line<'_> {
