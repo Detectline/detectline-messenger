@@ -256,6 +256,17 @@ where
                     })
                 }
             }
+            (Some(_), ClientMsg::Live { to, ciphertext }) => {
+                if ciphertext.len() <= MAX_CIPHERTEXT {
+                    relay.live(to, ciphertext);
+                    None
+                } else {
+                    Some(ServerMsg::Error {
+                        code: ErrorCode::TooLarge,
+                        reference: None,
+                    })
+                }
+            }
             (Some(_), ClientMsg::Ping) => Some(ServerMsg::Pong),
         };
         if let Some(reply) = reply {

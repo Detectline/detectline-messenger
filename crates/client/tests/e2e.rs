@@ -282,3 +282,40 @@ async fn call_signaling_and_media_through_the_relay() {
     .await;
     assert!(matches!(alice.chat.call, CallState::Idle));
 }
+
+#[tokio::test]
+async fn read_receipts_and_typing() {
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice_id, bob_id) = (alice.identity.id, bob.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit("did you read this?");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[0].chat.lines[&bob_id]
+            .iter()
+            .any(|l| l.kind == LineKind::Read)
+    })
+    .await;
+
+    bob.chat.select(0);
+    bob.chat.typing();
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[0].chat.is_typing(&bob_id)
+    })
+    .await;
+    bob.chat.submit("yes");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[0].chat, &bob_id) == ["yes"]
+    })
+    .await;
+    assert!(!alice.chat.is_typing(&bob_id));
+    assert!(bob.chat.contacts.iter().any(|c| c.id == alice_id));
+}

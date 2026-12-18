@@ -217,7 +217,10 @@ impl Ui {
                 KeyCode::PageUp => self.scroll += 5,
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
                 KeyCode::Char(c) if self.input.chars().count() < MAX_MESSAGE_CHARS => {
-                    self.input.push(c)
+                    self.input.push(c);
+                    if !self.input.starts_with('/') {
+                        chat.typing();
+                    }
                 }
                 _ => {}
             },
@@ -372,7 +375,12 @@ impl Ui {
             .timer
             .map(|s| format!(" · ⏱ {}", crate::app::timer_label(s)))
             .unwrap_or_default();
-        let title = format!(" {}{}{} ", contact.name, mark, timer);
+        let typing = if chat.is_typing(&contact.id) {
+            " · typing…"
+        } else {
+            ""
+        };
+        let title = format!(" {}{}{}{} ", contact.name, mark, timer, typing);
         let mut lines = Vec::new();
         for l in chat.lines.get(&contact.id).into_iter().flatten() {
             let time = Span::styled(format!("{} ", l.time), Style::new().fg(MUTED));
@@ -403,6 +411,7 @@ impl Ui {
                     let (state, color) = match kind {
                         LineKind::Pending => (" …", MUTED),
                         LineKind::Failed => (" ✗ not sent", DANGER),
+                        LineKind::Read => (" ✓✓", OK),
                         _ => (" ✓", OK),
                     };
                     Line::from(vec![

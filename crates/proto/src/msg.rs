@@ -50,6 +50,11 @@ pub enum ClientMsg {
     Ack {
         ids: Vec<u64>,
     },
+    /// An encrypted message for an online account only (typing indicators). Never stored.
+    Live {
+        to: AccountId,
+        ciphertext: String,
+    },
     /// Real-time data (call audio) for an online account. Never stored; dropped if they're offline.
     Stream {
         to: AccountId,
@@ -98,6 +103,9 @@ pub enum ServerMsg {
     },
     Stream {
         data: String,
+    },
+    Live {
+        ciphertext: String,
     },
     Pong,
 }

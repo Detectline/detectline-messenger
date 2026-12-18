@@ -37,10 +37,27 @@ pub struct Contact {
     pub timer: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub receipts: bool,
+    pub typing: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            receipts: true,
+            typing: true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct VaultData {
     pub crypto: CryptoState,
     pub contacts: Vec<Contact>,
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 pub struct Vault {
@@ -198,6 +215,7 @@ mod tests {
                 curve_key: None,
                 timer: None,
             }],
+            settings: Settings::default(),
         }
     }
 

@@ -37,13 +37,21 @@ pub enum Content {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
     },
     Voice {
         clip: String,
         millis: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
     },
+    Read {
+        ids: Vec<u64>,
+    },
+    Typing,
     Timer {
         secs: Option<u32>,
     },
@@ -65,6 +73,7 @@ impl Content {
         Self::Text {
             body: body.into(),
             expires: None,
+            id: None,
         }
     }
 }
