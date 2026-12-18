@@ -1,0 +1,20 @@
+[package]
+name = "dlm-relay"
+description = "In-memory relay for Detectline Messenger: stores nothing on disk, logs nothing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dlm-proto.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
