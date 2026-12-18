@@ -2,3 +2,4 @@ target/
 *.vault
 .env
 .DS_Store
+dist/

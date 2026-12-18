@@ -1,0 +1,93 @@
+name: Release
+
+# Runs only when a maintainer pushes a version tag. Nothing here runs on pull requests.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.97.0"
+  RUSTUP_TOOLCHAIN: "1.97.0"
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            name: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            name: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    # The same image scripts/reproduce.sh uses, so anyone can rebuild these exact bytes.
+    container: rust:1.97.0-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake libasound2-dev
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: scripts/build-release.sh ${{ matrix.name }}
+        env:
+          CARGO_TARGET_DIR: /tmp/dlm-target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*.tar.gz
+
+  macos:
+    strategy:
+      matrix:
+        include:
+          - name: macos-arm64
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            target: x86_64-apple-darwin
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.target }}
+      - run: brew install gnu-tar cmake
+      - run: scripts/build-release.sh ${{ matrix.name }}
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - run: scripts/build-release.sh windows-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*.zip
+
+  publish:
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes --title "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}

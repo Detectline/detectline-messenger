@@ -45,6 +45,18 @@ Most messengers know who you are before you send a word: a phone number, an emai
 
 ## Get started
 
+### Download
+
+Every release has ready-made binaries of `dlm` and `dlm-relay` for Linux (x86_64, aarch64), macOS (Apple silicon, Intel) and Windows on the [releases page](https://github.com/Detectline/detectline-messenger/releases). Unpack the archive for your system and you're ready.
+
+Check what you downloaded against `SHA256SUMS` on the same page:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+### Build from source
+
 You need [Rust](https://rustup.rs) 1.96 or newer and [CMake](https://cmake.org) (to build the Opus voice codec). On Linux, also install the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
 
 ```bash
@@ -52,6 +64,8 @@ git clone https://github.com/Detectline/detectline-messenger
 cd detectline-messenger
 cargo build --release
 ```
+
+### Run it
 
 Run a relay (or use one someone you trust runs):
 
@@ -263,6 +277,23 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 - Secrets in memory are wiped (zeroized) when they are no longer needed, and core dumps are turned off on Linux and macOS so keys can't end up in a crash file.
 - On Linux and macOS the vault is readable only by you (`0600`). On Windows it lives in your user profile (`%LOCALAPPDATA%\detectline-messenger`).
 
+## Reproducible builds
+
+The Linux release binaries can be rebuilt bit for bit, so you don't have to trust that they came from this source code. `scripts/build-release.sh` pins everything that would otherwise change between builds:
+
+- the toolchain (Rust 1.97.0 in the `rust:1.97.0-bookworm` container) and the locked dependencies (`--locked`),
+- the build paths, rewritten with `--remap-path-prefix` for Rust and `-ffile-prefix-map` for the C code (Opus, aws-lc),
+- timestamps (`SOURCE_DATE_EPOCH` from the commit), the linker build ID, and the archive itself (sorted entries, fixed owner and times, `gzip -n`).
+
+To check a release, check out its tag and run the same build in Docker:
+
+```bash
+git checkout v0.2.0
+scripts/reproduce.sh
+```
+
+It prints the SHA-256 of the archive it built. It should match the line for your platform in the release's `SHA256SUMS`. The macOS and Windows builds use the same script and toolchain, but their linkers and archive tools don't guarantee identical output yet.
+
 ## Project layout
 
 | Path                | What it is                                                                     |
@@ -271,6 +302,7 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 | `crates/relay`      | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
 | `crates/client`     | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
 | `crates/nym-bridge` | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
+| `scripts`           | Release build and the script to reproduce it                                   |
 
 Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
 
