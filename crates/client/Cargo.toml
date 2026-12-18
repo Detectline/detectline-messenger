@@ -40,6 +40,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 vodozemac = "0.12"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize.workspace = true
 
 [dev-dependencies]

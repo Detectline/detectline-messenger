@@ -462,11 +462,14 @@ impl Chat {
         self.refreshed.remove(&id);
     }
 
-    /// True when the device list is recent and there is a session with every device on it.
+    /// True when the device list is recent, the account's seal key is known and there is a
+    /// session with every device on it.
     fn ready(&self, id: &AccountId) -> bool {
-        self.refreshed
-            .get(id)
-            .is_some_and(|t| t.elapsed() < DEVICE_REFRESH)
+        (*id == self.identity.id || self.crypto.can_seal(id))
+            && self
+                .refreshed
+                .get(id)
+                .is_some_and(|t| t.elapsed() < DEVICE_REFRESH)
             && self
                 .devices_of(id)
                 .iter()
@@ -599,7 +602,7 @@ impl Chat {
     /// Returns false for a message no session here can open. It stays on the relay, since it
     /// may belong to this account's other vault, and expires there if nobody picks it up.
     fn receive(&mut self, ciphertext: &str) -> bool {
-        match self.crypto.decrypt(ciphertext) {
+        match self.crypto.decrypt(&self.identity, ciphertext) {
             Ok(incoming) => {
                 let from = incoming.from;
                 let device = incoming.curve_key;

@@ -15,6 +15,8 @@ pub struct Bundle {
     pub identity_key: String,
     pub curve_key: String,
     pub signing_key: String,
+    /// The account's X25519 key for sealed envelopes. The same on every device.
+    pub seal_key: String,
     pub signature: String,
     #[serde(default)]
     pub one_time_keys: Vec<OneTimeKey>,

@@ -101,12 +101,15 @@ where
         .await;
 
     let mut account: Option<Device> = None;
+    // A connection that never logs in may still fetch bundles and send. That is how clients send
+    // without the relay learning who they are. Once it has done so it can't log in.
+    let mut anonymous = false;
     let mut limit = RateLimit::new(RATE_PER_SEC, RATE_BURST);
     let mut stream_limit = RateLimit::new(STREAM_PER_SEC, STREAM_BURST);
     let opened = Instant::now();
 
     loop {
-        let timeout = if account.is_some() {
+        let timeout = if account.is_some() || anonymous {
             IDLE_TIMEOUT
         } else {
             LOGIN_TIMEOUT.saturating_sub(opened.elapsed())
@@ -151,7 +154,21 @@ where
         }
 
         let me: Option<AccountId> = account.as_ref().map(|d| d.0);
+        if me.is_none() && !matches!(msg, ClientMsg::Auth { .. }) {
+            anonymous = matches!(
+                msg,
+                ClientMsg::FetchBundle { .. }
+                    | ClientMsg::Send { .. }
+                    | ClientMsg::Live { .. }
+                    | ClientMsg::Stream { .. }
+                    | ClientMsg::Ping
+            ) || anonymous;
+        }
         let reply = match (me, msg) {
+            (None, ClientMsg::Auth { .. }) if anonymous => Some(ServerMsg::Error {
+                code: ErrorCode::BadRequest,
+                reference: None,
+            }),
             (
                 None,
                 ClientMsg::Auth {
@@ -186,11 +203,7 @@ where
                     break;
                 }
             }
-            (None, ClientMsg::Ping) => Some(ServerMsg::Pong),
-            (None, _) => Some(ServerMsg::Error {
-                code: ErrorCode::Unauthorized,
-                reference: None,
-            }),
+            (_, ClientMsg::Ping) => Some(ServerMsg::Pong),
             (Some(_), ClientMsg::Auth { .. }) => Some(ServerMsg::Error {
                 code: ErrorCode::BadRequest,
                 reference: None,
@@ -213,7 +226,7 @@ where
                     })
                 }
             }
-            (Some(_), ClientMsg::FetchBundle { account_id, known }) => {
+            (_, ClientMsg::FetchBundle { account_id, known }) => {
                 if known.len() <= MAX_DEVICES * 2 {
                     Some(ServerMsg::Bundle {
                         account_id,
@@ -231,7 +244,7 @@ where
                 None
             }
             (
-                Some(_),
+                _,
                 ClientMsg::Send {
                     to,
                     device,
@@ -265,7 +278,7 @@ where
                     })
                 }
             }
-            (Some(_), ClientMsg::Stream { to, device, data }) => {
+            (_, ClientMsg::Stream { to, device, data }) => {
                 if data.len() <= MAX_STREAM_DATA {
                     relay.forward(&(to, device), ServerMsg::Stream { data });
                     None
@@ -277,7 +290,7 @@ where
                 }
             }
             (
-                Some(_),
+                _,
                 ClientMsg::Live {
                     to,
                     device,
@@ -294,7 +307,10 @@ where
                     })
                 }
             }
-            (Some(_), ClientMsg::Ping) => Some(ServerMsg::Pong),
+            (None, _) => Some(ServerMsg::Error {
+                code: ErrorCode::Unauthorized,
+                reference: None,
+            }),
         };
         if let Some(reply) = reply {
             if tx.send(Outgoing::Msg(reply)).await.is_err() {

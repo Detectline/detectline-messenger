@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod harden;
 pub mod net;
 pub mod safety;
+pub mod seal;
 pub mod tor;
 pub mod tui;
 pub mod vault;

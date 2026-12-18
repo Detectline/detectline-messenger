@@ -104,13 +104,15 @@ async fn publish(c: &mut Client, keys: usize) {
 fn bundle_for(c: &Client, keys: usize) -> Bundle {
     let curve = c.device;
     let signing = [4u8; 32];
+    let seal = [5u8; 32];
     Bundle {
         identity_key: b64(c.key.verifying_key().as_bytes()),
         curve_key: b64(&curve),
         signing_key: b64(&signing),
+        seal_key: b64(&seal),
         signature: b64(&c
             .key
-            .sign(&bundle_message(&c.id, &curve, &signing))
+            .sign(&bundle_message(&c.id, &curve, &signing, &seal))
             .to_bytes()),
         one_time_keys: (0..keys)
             .map(|i| OneTimeKey {
@@ -150,12 +152,7 @@ async fn login_needs_a_valid_signature() {
 async fn requests_before_login_are_refused() {
     let url = start().await;
     let (mut c, _) = connect(&url, SigningKey::generate(&mut OsRng)).await;
-    let msg = ClientMsg::Send {
-        to: c.id,
-        device: c.device(),
-        reference: 1,
-        ciphertext: "x".into(),
-    };
+    let msg = ClientMsg::Ack { ids: vec![1] };
     send(&mut c.ws, &msg).await;
     assert!(matches!(
         recv(&mut c.ws).await,
@@ -187,7 +184,7 @@ async fn bundles_are_verified_and_keys_claimed_once() {
     someone_elses.curve_key = b64(&[8u8; 32]);
     someone_elses.signature = b64(&bob
         .key
-        .sign(&bundle_message(&bob.id, &[8u8; 32], &[4u8; 32]))
+        .sign(&bundle_message(&bob.id, &[8u8; 32], &[4u8; 32], &[5u8; 32]))
         .to_bytes());
     send(
         &mut bob.ws,
@@ -472,4 +469,60 @@ async fn live_messages_reach_online_accounts_and_are_never_stored() {
         panic!("expected a live message")
     };
     assert_eq!(ciphertext, "typing");
+}
+
+#[tokio::test]
+async fn anonymous_connections_can_send_but_not_log_in() {
+    let url = start().await;
+    let mut bob = login(&url, SigningKey::generate(&mut OsRng)).await;
+    publish(&mut bob, 1).await;
+
+    let (mut anon, nonce) = connect(&url, SigningKey::generate(&mut OsRng)).await;
+    send(
+        &mut anon.ws,
+        &ClientMsg::FetchBundle {
+            account_id: bob.id,
+            known: vec![],
+        },
+    )
+    .await;
+    let ServerMsg::Bundle { bundles, .. } = recv(&mut anon.ws).await else {
+        panic!()
+    };
+    assert_eq!(bundles.len(), 1);
+    let msg = ClientMsg::Send {
+        to: bob.id,
+        device: bob.device(),
+        reference: 3,
+        ciphertext: "from nobody".into(),
+    };
+    send(&mut anon.ws, &msg).await;
+    assert!(matches!(
+        recv(&mut anon.ws).await,
+        ServerMsg::Accepted { reference: 3 }
+    ));
+    let ciphertext = loop {
+        if let ServerMsg::Deliver { ciphertext, .. } = recv(&mut bob.ws).await {
+            break ciphertext;
+        }
+    };
+    assert_eq!(ciphertext, "from nobody");
+
+    let auth = ClientMsg::Auth {
+        account_id: anon.id,
+        identity_key: b64(anon.key.verifying_key().as_bytes()),
+        device: anon.device(),
+        signature: b64(&anon
+            .key
+            .sign(&auth_message(&nonce, &anon.device))
+            .to_bytes()),
+    };
+    send(&mut anon.ws, &auth).await;
+    assert!(matches!(
+        recv(&mut anon.ws).await,
+        ServerMsg::Error {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
 }

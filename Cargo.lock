@@ -1420,6 +1420,7 @@ dependencies = [
  "tor-rtcompat",
  "vodozemac",
  "webpki-roots 1.0.12",
+ "x25519-dalek",
  "zeroize",
 ]
 
