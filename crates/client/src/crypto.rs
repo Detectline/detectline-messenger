@@ -1,0 +1,541 @@
+//! Olm sessions: bundles, encryption and decryption.
+
+use crate::account::Identity;
+use dlm_proto::encoding::{b64, unb64, unb64_array};
+use dlm_proto::sign::{binding_message, bundle_message, verify_identity};
+use dlm_proto::{AccountId, Bundle, OneTimeKey};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use vodozemac::olm::{
+    Account, AccountPickle, OlmMessage, PreKeyMessage, Session, SessionConfig, SessionPickle,
+};
+use vodozemac::Curve25519PublicKey;
+
+const SESSIONS_PER_CONTACT: usize = 3;
+pub const ONE_TIME_KEYS: usize = 50;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CryptoError {
+    #[error("no session with this contact yet")]
+    NoSession,
+    #[error("the contact's keys don't verify")]
+    BadBundle,
+    #[error("the contact has no keys left on the relay")]
+    NoKeys,
+    #[error("message could not be decrypted")]
+    Undecryptable,
+    #[error("message is malformed")]
+    Malformed,
+    #[error("sender's identity doesn't match the session")]
+    Impostor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Content {
+    Text {
+        body: String,
+    },
+    Voice {
+        clip: String,
+        millis: u32,
+    },
+    CallOffer {
+        call: String,
+        key: String,
+        sent_at: u64,
+    },
+    CallAnswer {
+        call: String,
+    },
+    CallEnd {
+        call: String,
+    },
+}
+
+impl Content {
+    pub fn text(body: impl Into<String>) -> Self {
+        Self::Text { body: body.into() }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Payload {
+    from: AccountId,
+    identity_key: String,
+    curve_key: String,
+    binding: String,
+    #[serde(flatten)]
+    content: Content,
+}
+
+pub struct Incoming {
+    pub from: AccountId,
+    pub content: Content,
+    pub identity_key: String,
+    pub curve_key: String,
+}
+
+struct Entry {
+    session: Session,
+    remote_curve: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct StoredSession {
+    pickle: SessionPickle,
+    remote_curve: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CryptoState {
+    account: AccountPickle,
+    sessions: Vec<(AccountId, Vec<StoredSession>)>,
+}
+
+pub struct Crypto {
+    account: Account,
+    sessions: HashMap<AccountId, Vec<Entry>>,
+}
+
+impl Default for Crypto {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Crypto {
+    pub fn new() -> Self {
+        Self {
+            account: Account::new(),
+            sessions: HashMap::new(),
+        }
+    }
+
+    pub fn from_state(state: CryptoState) -> Self {
+        let sessions = state
+            .sessions
+            .into_iter()
+            .map(|(id, list)| {
+                let entries = list
+                    .into_iter()
+                    .map(|s| Entry {
+                        session: Session::from_pickle(s.pickle),
+                        remote_curve: s.remote_curve,
+                    })
+                    .collect();
+                (id, entries)
+            })
+            .collect();
+        Self {
+            account: Account::from_pickle(state.account),
+            sessions,
+        }
+    }
+
+    pub fn state(&self) -> CryptoState {
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|(id, list)| {
+                let stored = list
+                    .iter()
+                    .map(|e| StoredSession {
+                        pickle: e.session.pickle(),
+                        remote_curve: e.remote_curve.clone(),
+                    })
+                    .collect();
+                (*id, stored)
+            })
+            .collect();
+        CryptoState {
+            account: self.account.pickle(),
+            sessions,
+        }
+    }
+
+    pub fn curve_key(&self) -> String {
+        self.account.curve25519_key().to_base64()
+    }
+
+    pub fn has_session(&self, contact: &AccountId) -> bool {
+        self.sessions.get(contact).is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn forget(&mut self, contact: &AccountId) {
+        self.sessions.remove(contact);
+    }
+
+    pub fn bundle(&mut self, identity: &Identity) -> Bundle {
+        self.account.generate_one_time_keys(ONE_TIME_KEYS);
+        if self.account.fallback_key().is_empty() {
+            self.account.generate_fallback_key();
+        }
+        let keys = self.account.identity_keys();
+        let one_time_keys = self
+            .account
+            .one_time_keys()
+            .into_iter()
+            .map(|(id, key)| OneTimeKey {
+                id: id.to_base64(),
+                key: key.to_base64(),
+            })
+            .collect();
+        let fallback_key = self
+            .account
+            .fallback_key()
+            .into_iter()
+            .next()
+            .map(|(id, key)| OneTimeKey {
+                id: id.to_base64(),
+                key: key.to_base64(),
+            });
+        self.account.mark_keys_as_published();
+        let signature = identity.sign(&bundle_message(
+            &identity.id,
+            keys.curve25519.as_bytes(),
+            keys.ed25519.as_bytes(),
+        ));
+        Bundle {
+            identity_key: identity.identity_key(),
+            curve_key: keys.curve25519.to_base64(),
+            signing_key: keys.ed25519.to_base64(),
+            signature,
+            one_time_keys,
+            fallback_key,
+        }
+    }
+
+    pub fn start_session(
+        &mut self,
+        contact: AccountId,
+        bundle: &Bundle,
+    ) -> Result<(), CryptoError> {
+        if !bundle.verify(&contact) {
+            return Err(CryptoError::BadBundle);
+        }
+        let curve = Curve25519PublicKey::from_base64(&bundle.curve_key)
+            .map_err(|_| CryptoError::BadBundle)?;
+        let otk = bundle
+            .one_time_keys
+            .first()
+            .or(bundle.fallback_key.as_ref())
+            .ok_or(CryptoError::NoKeys)?;
+        let otk = Curve25519PublicKey::from_base64(&otk.key).map_err(|_| CryptoError::BadBundle)?;
+        let session = self
+            .account
+            .create_outbound_session(SessionConfig::version_1(), curve, otk)
+            .map_err(|_| CryptoError::BadBundle)?;
+        self.insert(
+            contact,
+            Entry {
+                session,
+                remote_curve: bundle.curve_key.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    fn insert(&mut self, contact: AccountId, entry: Entry) {
+        let list = self.sessions.entry(contact).or_default();
+        list.insert(0, entry);
+        list.truncate(SESSIONS_PER_CONTACT);
+    }
+
+    pub fn encrypt(
+        &mut self,
+        identity: &Identity,
+        to: &AccountId,
+        content: &Content,
+    ) -> Result<String, CryptoError> {
+        let curve_key = self.curve_key();
+        let curve_bytes = unb64_array::<32>(&curve_key).ok_or(CryptoError::Malformed)?;
+        let payload = Payload {
+            from: identity.id,
+            identity_key: identity.identity_key(),
+            binding: identity.sign(&binding_message(&identity.id, &curve_bytes)),
+            curve_key,
+            content: content.clone(),
+        };
+        let plaintext = zeroize::Zeroizing::new(
+            serde_json::to_vec(&payload).map_err(|_| CryptoError::Malformed)?,
+        );
+        let entry = self
+            .sessions
+            .get_mut(to)
+            .and_then(|l| l.first_mut())
+            .ok_or(CryptoError::NoSession)?;
+        let message = entry
+            .session
+            .encrypt(plaintext.as_slice())
+            .map_err(|_| CryptoError::Malformed)?;
+        let (kind, bytes) = message.to_parts();
+        Ok(format!("{kind}:{}", b64(&bytes)))
+    }
+
+    pub fn decrypt(&mut self, ciphertext: &str) -> Result<Incoming, CryptoError> {
+        let (kind, body) = ciphertext.split_once(':').ok_or(CryptoError::Malformed)?;
+        let kind: usize = kind.parse().map_err(|_| CryptoError::Malformed)?;
+        let bytes = unb64(body).ok_or(CryptoError::Malformed)?;
+        let message = OlmMessage::from_parts(kind, &bytes).map_err(|_| CryptoError::Malformed)?;
+        if let Some(found) = self.try_existing(&message) {
+            return found;
+        }
+        match &message {
+            OlmMessage::PreKey(pre) => self.inbound(pre),
+            OlmMessage::Normal(_) => Err(CryptoError::Undecryptable),
+        }
+    }
+
+    fn try_existing(&mut self, message: &OlmMessage) -> Option<Result<Incoming, CryptoError>> {
+        let prekey_keys = match message {
+            OlmMessage::PreKey(pre) => Some(pre.session_keys()),
+            OlmMessage::Normal(_) => None,
+        };
+        for (contact, list) in self.sessions.iter_mut() {
+            for (index, entry) in list.iter_mut().enumerate() {
+                if prekey_keys.is_some_and(|k| k != entry.session.session_keys()) {
+                    continue;
+                }
+                let mut trial = Session::from_pickle(entry.session.pickle());
+                let Ok(plain) = trial.decrypt(message) else {
+                    continue;
+                };
+                let plain = zeroize::Zeroizing::new(plain);
+                let result = open(&plain, &entry.remote_curve).and_then(|incoming| {
+                    if incoming.from == *contact {
+                        Ok(incoming)
+                    } else {
+                        Err(CryptoError::Impostor)
+                    }
+                });
+                if result.is_ok() {
+                    entry.session = trial;
+                    if index > 0 {
+                        let e = list.remove(index);
+                        list.insert(0, e);
+                    }
+                }
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    fn inbound(&mut self, pre: &PreKeyMessage) -> Result<Incoming, CryptoError> {
+        let their_curve = pre.identity_key();
+        let created = self
+            .account
+            .create_inbound_session(SessionConfig::version_1(), their_curve, pre)
+            .map_err(|_| CryptoError::Undecryptable)?;
+        let plain = zeroize::Zeroizing::new(created.plaintext);
+        let incoming = open(&plain, &their_curve.to_base64())?;
+        self.insert(
+            incoming.from,
+            Entry {
+                session: created.session,
+                remote_curve: incoming.curve_key.clone(),
+            },
+        );
+        Ok(incoming)
+    }
+}
+
+fn open(plain: &[u8], session_curve: &str) -> Result<Incoming, CryptoError> {
+    let payload: Payload = serde_json::from_slice(plain).map_err(|_| CryptoError::Malformed)?;
+    if payload.curve_key != session_curve {
+        return Err(CryptoError::Impostor);
+    }
+    let curve = unb64_array::<32>(&payload.curve_key).ok_or(CryptoError::Malformed)?;
+    verify_identity(
+        &payload.from,
+        &payload.identity_key,
+        &binding_message(&payload.from, &curve),
+        &payload.binding,
+    )
+    .map_err(|_| CryptoError::Impostor)?;
+    Ok(Incoming {
+        from: payload.from,
+        content: payload.content,
+        identity_key: payload.identity_key,
+        curve_key: payload.curve_key,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::AccountKey;
+
+    struct Side {
+        identity: Identity,
+        crypto: Crypto,
+    }
+
+    fn side() -> Side {
+        Side {
+            identity: AccountKey::generate().identity(),
+            crypto: Crypto::new(),
+        }
+    }
+
+    fn connect(a: &mut Side, b: &mut Side) {
+        let bundle = b.crypto.bundle(&b.identity);
+        let mut claimed = bundle.clone();
+        claimed.one_time_keys.truncate(1);
+        a.crypto.start_session(b.identity.id, &claimed).unwrap();
+    }
+
+    #[test]
+    fn conversation_both_ways() {
+        let (mut alice, mut bob) = (side(), side());
+        connect(&mut alice, &mut bob);
+        let c1 = alice
+            .crypto
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("hi bob"))
+            .unwrap();
+        let got = bob.crypto.decrypt(&c1).unwrap();
+        assert_eq!(
+            (got.from, got.content),
+            (alice.identity.id, Content::text("hi bob"))
+        );
+        let c2 = bob
+            .crypto
+            .encrypt(
+                &bob.identity,
+                &alice.identity.id,
+                &Content::text("hi alice"),
+            )
+            .unwrap();
+        assert_eq!(
+            alice.crypto.decrypt(&c2).unwrap().content,
+            Content::text("hi alice")
+        );
+        for i in 0..5 {
+            let c = alice
+                .crypto
+                .encrypt(
+                    &alice.identity,
+                    &bob.identity.id,
+                    &Content::text(format!("m{i}")),
+                )
+                .unwrap();
+            assert_eq!(
+                bob.crypto.decrypt(&c).unwrap().content,
+                Content::text(format!("m{i}"))
+            );
+        }
+    }
+
+    #[test]
+    fn replayed_message_is_rejected() {
+        let (mut alice, mut bob) = (side(), side());
+        connect(&mut alice, &mut bob);
+        let c1 = alice
+            .crypto
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("once"))
+            .unwrap();
+        bob.crypto.decrypt(&c1).unwrap();
+        let c2 = bob
+            .crypto
+            .encrypt(&bob.identity, &alice.identity.id, &Content::text("ok"))
+            .unwrap();
+        alice.crypto.decrypt(&c2).unwrap();
+        let c3 = alice
+            .crypto
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("twice?"))
+            .unwrap();
+        bob.crypto.decrypt(&c3).unwrap();
+        assert!(bob.crypto.decrypt(&c3).is_err());
+    }
+
+    #[test]
+    fn forged_bundle_is_refused() {
+        let (mut alice, mut bob) = (side(), side());
+        let mallory = side();
+        let mut bundle = bob.crypto.bundle(&bob.identity);
+        bundle.curve_key = mallory.crypto.curve_key();
+        assert_eq!(
+            alice.crypto.start_session(bob.identity.id, &bundle),
+            Err(CryptoError::BadBundle)
+        );
+    }
+
+    #[test]
+    fn sender_cannot_claim_another_account() {
+        let (mut mallory, mut bob) = (side(), side());
+        let alice = side();
+        connect(&mut mallory, &mut bob);
+        let curve = unb64_array::<32>(&mallory.crypto.curve_key()).unwrap();
+        let forged = Payload {
+            from: alice.identity.id,
+            identity_key: alice.identity.identity_key(),
+            curve_key: mallory.crypto.curve_key(),
+            binding: mallory
+                .identity
+                .sign(&binding_message(&alice.identity.id, &curve)),
+            content: Content::text("I'm Alice"),
+        };
+        let entry = mallory
+            .crypto
+            .sessions
+            .get_mut(&bob.identity.id)
+            .unwrap()
+            .first_mut()
+            .unwrap();
+        let (kind, bytes) = entry
+            .session
+            .encrypt(serde_json::to_vec(&forged).unwrap())
+            .unwrap()
+            .to_parts();
+        let ciphertext = format!("{kind}:{}", b64(&bytes));
+        assert_eq!(
+            bob.crypto.decrypt(&ciphertext).err(),
+            Some(CryptoError::Impostor)
+        );
+    }
+
+    #[test]
+    fn state_survives_a_restart() {
+        let (mut alice, mut bob) = (side(), side());
+        connect(&mut alice, &mut bob);
+        let c1 = alice
+            .crypto
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("before"))
+            .unwrap();
+        bob.crypto.decrypt(&c1).unwrap();
+        let json = serde_json::to_vec(&bob.crypto.state()).unwrap();
+        bob.crypto = Crypto::from_state(serde_json::from_slice(&json).unwrap());
+        let c2 = alice
+            .crypto
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("after"))
+            .unwrap();
+        assert_eq!(
+            bob.crypto.decrypt(&c2).unwrap().content,
+            Content::text("after")
+        );
+    }
+
+    #[test]
+    fn fallback_key_works_when_one_time_keys_run_out() {
+        let (mut alice, mut bob) = (side(), side());
+        let mut bundle = bob.crypto.bundle(&bob.identity);
+        bundle.one_time_keys.clear();
+        alice
+            .crypto
+            .start_session(bob.identity.id, &bundle)
+            .unwrap();
+        let c = alice
+            .crypto
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &Content::text("via fallback"),
+            )
+            .unwrap();
+        assert_eq!(
+            bob.crypto.decrypt(&c).unwrap().content,
+            Content::text("via fallback")
+        );
+    }
+}

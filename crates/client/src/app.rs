@@ -1,0 +1,918 @@
+//! Chat state and logic, independent of the terminal.
+
+use crate::account::Identity;
+use crate::crypto::{Content, Crypto, CryptoError};
+use crate::net::NetEvent;
+use crate::safety::safety_number;
+use crate::vault::{Contact, Vault, VaultData};
+use crate::voice::call::MediaKey;
+use crate::voice::codec::MAX_CLIP_MS;
+use crate::voice::mask::VoiceMask;
+use dlm_proto::encoding::{b64, unb64, unb64_array};
+use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub const MAX_MESSAGE_CHARS: usize = 4000;
+const MAX_NAME_CHARS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    Pending,
+    Sent,
+    Failed,
+    Received,
+    System,
+}
+
+#[derive(Clone, Debug)]
+pub struct Voice {
+    pub clip: Arc<Vec<u8>>,
+    pub millis: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub kind: LineKind,
+    pub text: String,
+    pub time: String,
+    pub voice: Option<Voice>,
+    reference: Option<u64>,
+}
+
+pub fn voice_label(millis: u32) -> String {
+    let secs = millis.div_ceil(1000);
+    format!("voice message {}:{:02}", secs / 60, secs % 60)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    StartingTor,
+    Connecting,
+    Online,
+    Offline(String),
+    Replaced,
+}
+
+pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
+const OFFER_MAX_AGE_SECS: u64 = 60;
+
+#[derive(Clone)]
+pub struct CallInfo {
+    pub peer: AccountId,
+    pub call_id: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+    pub since: Instant,
+}
+
+impl CallInfo {
+    pub fn media_key(&self) -> MediaKey {
+        MediaKey::new(*self.key, self.call_id)
+    }
+}
+
+#[derive(Clone, Default)]
+pub enum CallState {
+    #[default]
+    Idle,
+    Outgoing(CallInfo),
+    Incoming(CallInfo),
+    Active(CallInfo),
+}
+
+impl CallState {
+    pub fn info(&self) -> Option<&CallInfo> {
+        match self {
+            CallState::Idle => None,
+            CallState::Outgoing(c) | CallState::Incoming(c) | CallState::Active(c) => Some(c),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub struct Chat {
+    pub identity: Arc<Identity>,
+    crypto: Crypto,
+    vault: Option<Vault>,
+    pub contacts: Vec<Contact>,
+    pub selected: usize,
+    pub lines: HashMap<AccountId, Vec<Line>>,
+    pub unread: HashMap<AccountId, usize>,
+    pub status: Status,
+    pub notice: Option<String>,
+    pub outbox: Vec<ClientMsg>,
+    pub quit: bool,
+    pending: HashMap<AccountId, Vec<(u64, Content)>>,
+    pub play_requests: Vec<Arc<Vec<u8>>>,
+    pub call: CallState,
+    pub muted: bool,
+    pub voice_mask: VoiceMask,
+    pub media_in: Vec<String>,
+    awaiting_bundle: HashSet<AccountId>,
+    in_flight: HashMap<u64, AccountId>,
+    next_ref: u64,
+}
+
+fn now() -> String {
+    chrono::Local::now().format("%H:%M").to_string()
+}
+
+impl Chat {
+    pub fn open(identity: Arc<Identity>, vault: Option<Vault>) -> anyhow::Result<Self> {
+        let (crypto, contacts) = match vault.as_ref().map(|v| v.load(&identity)).transpose()? {
+            Some(Some(data)) => (Crypto::from_state(data.crypto), data.contacts),
+            _ => (Crypto::new(), Vec::new()),
+        };
+        Ok(Self {
+            identity,
+            crypto,
+            vault,
+            contacts,
+            selected: 0,
+            lines: HashMap::new(),
+            unread: HashMap::new(),
+            status: Status::Connecting,
+            notice: None,
+            outbox: Vec::new(),
+            quit: false,
+            pending: HashMap::new(),
+            play_requests: Vec::new(),
+            call: CallState::Idle,
+            muted: false,
+            voice_mask: VoiceMask::Off,
+            media_in: Vec::new(),
+            awaiting_bundle: HashSet::new(),
+            in_flight: HashMap::new(),
+            next_ref: 1,
+        })
+    }
+
+    pub fn ephemeral(&self) -> bool {
+        self.vault.is_none()
+    }
+
+    pub fn current(&self) -> Option<&Contact> {
+        self.contacts.get(self.selected)
+    }
+
+    fn save(&mut self) {
+        let Some(vault) = &self.vault else { return };
+        let data = VaultData {
+            crypto: self.crypto.state(),
+            contacts: self.contacts.clone(),
+        };
+        if let Err(e) = vault.save(&self.identity, &data) {
+            self.notice = Some(format!("Couldn't save the vault: {e}"));
+        }
+    }
+
+    fn system(&mut self, contact: AccountId, text: impl Into<String>) {
+        self.lines.entry(contact).or_default().push(Line {
+            kind: LineKind::System,
+            text: text.into(),
+            time: now(),
+            voice: None,
+            reference: None,
+        });
+    }
+
+    fn system_here(&mut self, text: impl Into<String>) {
+        match self.current().map(|c| c.id) {
+            Some(id) => self.system(id, text),
+            None => self.notice = Some(text.into()),
+        }
+    }
+
+    pub fn select(&mut self, index: usize) {
+        if index < self.contacts.len() {
+            self.selected = index;
+            let id = self.contacts[index].id;
+            self.unread.remove(&id);
+        }
+    }
+
+    pub fn select_next(&mut self, forward: bool) {
+        let n = self.contacts.len();
+        if n > 0 {
+            self.select(if forward {
+                (self.selected + 1) % n
+            } else {
+                (self.selected + n - 1) % n
+            });
+        }
+    }
+
+    fn contact_index(&self, id: &AccountId) -> Option<usize> {
+        self.contacts.iter().position(|c| c.id == *id)
+    }
+
+    fn add_contact(&mut self, id: AccountId, name: String) -> usize {
+        if let Some(i) = self.contact_index(&id) {
+            return i;
+        }
+        self.contacts.push(Contact {
+            id,
+            name,
+            verified: false,
+            identity_key: None,
+            curve_key: None,
+        });
+        self.save();
+        self.contacts.len() - 1
+    }
+
+    pub fn on_net(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::StartingTor => self.status = Status::StartingTor,
+            NetEvent::Connecting => {
+                if self.status != Status::Online {
+                    self.status = Status::Connecting;
+                }
+            }
+            NetEvent::Online => {
+                self.status = Status::Online;
+                self.notice = None;
+                self.publish_keys();
+                for id in self.awaiting_bundle.clone() {
+                    self.outbox.push(ClientMsg::FetchBundle { account_id: id });
+                }
+            }
+            NetEvent::Offline(reason) => self.status = Status::Offline(reason),
+            NetEvent::Replaced => {
+                self.status = Status::Replaced;
+                self.notice = Some(
+                    "This account logged in somewhere else. This window is disconnected.".into(),
+                );
+            }
+            NetEvent::Message(msg) => self.on_server(msg),
+        }
+    }
+
+    fn publish_keys(&mut self) {
+        let bundle = self.crypto.bundle(&self.identity);
+        self.outbox.push(ClientMsg::PublishBundle { bundle });
+        self.save();
+    }
+
+    fn on_server(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Deliver { id, ciphertext } => {
+                self.outbox.push(ClientMsg::Ack { ids: vec![id] });
+                self.receive(&ciphertext);
+            }
+            ServerMsg::Bundle { account_id, bundle } => self.on_bundle(account_id, bundle),
+            ServerMsg::Accepted { reference } => self.mark(reference, LineKind::Sent),
+            ServerMsg::Error { code, reference } => {
+                if let Some(r) = reference {
+                    self.mark(r, LineKind::Failed);
+                }
+                self.notice = Some(match code {
+                    ErrorCode::RateLimited => {
+                        "Slow down: the relay is rate limiting this connection.".into()
+                    }
+                    ErrorCode::MailboxFull => {
+                        "The recipient's mailbox on the relay is full.".into()
+                    }
+                    ErrorCode::TooLarge => "That message is too long.".into(),
+                    other => format!("The relay refused a request ({other:?})."),
+                });
+            }
+            ServerMsg::KeysLow { .. } => self.publish_keys(),
+            ServerMsg::Stream { data } => {
+                if matches!(self.call, CallState::Active(_)) && self.media_in.len() < 256 {
+                    self.media_in.push(data);
+                }
+            }
+            ServerMsg::Challenge { .. }
+            | ServerMsg::AuthOk
+            | ServerMsg::Replaced
+            | ServerMsg::Pong => {}
+        }
+    }
+
+    fn mark(&mut self, reference: u64, kind: LineKind) {
+        let Some(contact) = self.in_flight.remove(&reference) else {
+            return;
+        };
+        let lines = self.lines.get_mut(&contact).into_iter().flatten();
+        if let Some(line) = lines.rev().find(|l| l.reference == Some(reference)) {
+            line.kind = kind;
+            line.reference = None;
+        }
+    }
+
+    fn receive(&mut self, ciphertext: &str) {
+        match self.crypto.decrypt(ciphertext) {
+            Ok(incoming) => {
+                let index = self.add_contact(incoming.from, "New contact".into());
+                let contact = &mut self.contacts[index];
+                let new_device = contact
+                    .curve_key
+                    .as_ref()
+                    .is_some_and(|k| *k != incoming.curve_key);
+                contact.curve_key = Some(incoming.curve_key);
+                contact.identity_key = Some(incoming.identity_key);
+                let name = contact.name.clone();
+                if new_device {
+                    self.system(incoming.from, format!("{name} logged in on a new device. Its keys are signed by their account."));
+                }
+                let from = incoming.from;
+                let (text, voice) = match incoming.content {
+                    Content::CallOffer { call, key, sent_at } => {
+                        self.on_call_offer(from, &call, &key, sent_at);
+                        self.save();
+                        return;
+                    }
+                    Content::CallAnswer { call } => {
+                        self.on_call_answer(from, &call);
+                        self.save();
+                        return;
+                    }
+                    Content::CallEnd { call } => {
+                        self.on_call_end(from, &call);
+                        self.save();
+                        return;
+                    }
+                    Content::Text { body } => (body, None),
+                    Content::Voice { clip, millis } => match unb64(&clip) {
+                        Some(clip) if millis <= MAX_CLIP_MS + 1000 => (
+                            voice_label(millis),
+                            Some(Voice {
+                                clip: Arc::new(clip),
+                                millis,
+                            }),
+                        ),
+                        _ => ("an unreadable voice message".into(), None),
+                    },
+                };
+                self.lines.entry(incoming.from).or_default().push(Line {
+                    kind: LineKind::Received,
+                    text,
+                    time: now(),
+                    voice,
+                    reference: None,
+                });
+                if self.current().map(|c| c.id) != Some(incoming.from) {
+                    *self.unread.entry(incoming.from).or_default() += 1;
+                }
+                self.save();
+            }
+            Err(CryptoError::Impostor) => {
+                self.notice = Some("Dropped a message whose sender didn't match its keys.".into());
+            }
+            Err(_) => self.notice = Some("A message couldn't be decrypted and was dropped.".into()),
+        }
+    }
+
+    fn on_bundle(&mut self, id: AccountId, bundle: Option<Bundle>) {
+        self.awaiting_bundle.remove(&id);
+        let waiting = self.pending.remove(&id).unwrap_or_default();
+        let started = match &bundle {
+            Some(b) => self.crypto.start_session(id, b).map_err(|e| e.to_string()),
+            None => Err("this account hasn't logged in yet; they need to open the app once".into()),
+        };
+        match started {
+            Ok(()) => {
+                let b = bundle.expect("started from a bundle");
+                if let Some(i) = self.contact_index(&id) {
+                    self.contacts[i].identity_key = Some(b.identity_key);
+                    self.contacts[i].curve_key = Some(b.curve_key);
+                }
+                for (reference, content) in waiting {
+                    self.encrypt_and_send(id, reference, &content);
+                }
+                self.save();
+            }
+            Err(reason) => {
+                for (reference, _) in waiting {
+                    self.in_flight.insert(reference, id);
+                    self.mark(reference, LineKind::Failed);
+                }
+                self.system(
+                    id,
+                    format!("Couldn't start an encrypted session: {reason}."),
+                );
+            }
+        }
+    }
+
+    fn encrypt_and_send(&mut self, to: AccountId, reference: u64, content: &Content) {
+        match self.crypto.encrypt(&self.identity, &to, content) {
+            Ok(ciphertext) => {
+                self.in_flight.insert(reference, to);
+                self.outbox.push(ClientMsg::Send {
+                    to,
+                    reference,
+                    ciphertext,
+                });
+            }
+            Err(e) => {
+                self.in_flight.insert(reference, to);
+                self.mark(reference, LineKind::Failed);
+                self.system(to, format!("Couldn't encrypt: {e}."));
+            }
+        }
+    }
+
+    fn send_text(&mut self, to: AccountId, text: String) {
+        self.send_content(to, Content::text(text.clone()), text, None);
+    }
+
+    pub fn submit_voice(&mut self, clip: Vec<u8>, millis: u32) {
+        let Some(to) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation before recording.".into());
+            return;
+        };
+        let content = Content::Voice {
+            clip: b64(&clip),
+            millis,
+        };
+        let voice = Voice {
+            clip: Arc::new(clip),
+            millis,
+        };
+        self.send_content(to, content, voice_label(millis), Some(voice));
+    }
+
+    fn send_content(
+        &mut self,
+        to: AccountId,
+        content: Content,
+        text: String,
+        voice: Option<Voice>,
+    ) {
+        let reference = self.next_ref;
+        self.next_ref += 1;
+        self.lines.entry(to).or_default().push(Line {
+            kind: LineKind::Pending,
+            text,
+            time: now(),
+            voice,
+            reference: Some(reference),
+        });
+        if self.crypto.has_session(&to) {
+            self.encrypt_and_send(to, reference, &content);
+            self.save();
+        } else {
+            self.pending
+                .entry(to)
+                .or_default()
+                .push((reference, content));
+            if self.awaiting_bundle.insert(to) {
+                self.outbox.push(ClientMsg::FetchBundle { account_id: to });
+            }
+        }
+    }
+
+    pub fn submit(&mut self, input: &str) {
+        let input = input.trim();
+        if input.is_empty() {
+            return;
+        }
+        if let Some(command) = input.strip_prefix('/') {
+            self.command(command);
+            return;
+        }
+        let Some(to) = self.current().map(|c| c.id) else {
+            self.notice = Some("Add a contact first: /add <account ID> <name>".into());
+            return;
+        };
+        if input.chars().count() > MAX_MESSAGE_CHARS {
+            self.notice = Some(format!(
+                "Messages are limited to {MAX_MESSAGE_CHARS} characters."
+            ));
+            return;
+        }
+        self.send_text(to, input.to_string());
+    }
+
+    fn command(&mut self, command: &str) {
+        let (name, rest) = command
+            .split_once(' ')
+            .map(|(a, b)| (a, b.trim()))
+            .unwrap_or((command, ""));
+        match name {
+            "add" => self.cmd_add(rest),
+            "rename" => self.cmd_rename(rest),
+            "remove" => self.cmd_remove(),
+            "verify" => self.cmd_verify(),
+            "verified" => self.cmd_verified(),
+            "id" => self.system_here(format!("Your account ID: {}", self.identity.id)),
+            "clear" => {
+                if let Some(id) = self.current().map(|c| c.id) {
+                    self.lines.remove(&id);
+                }
+            }
+            "burn" => {
+                if let Some(vault) = &self.vault {
+                    let _ = vault.burn();
+                }
+                self.vault = None;
+                self.quit = true;
+            }
+            "quit" | "exit" => self.quit = true,
+            "help" => self.system_here(HELP),
+            "play" => self.cmd_play(),
+            "call" => self.cmd_call(),
+            "answer" => self.cmd_answer(),
+            "hangup" => self.hang_up("Call ended."),
+            "voicemask" | "mask" => self.cmd_voice_mask(rest),
+            "mute" => {
+                self.muted = !self.muted;
+                self.notice = Some(
+                    if self.muted {
+                        "Microphone muted."
+                    } else {
+                        "Microphone on."
+                    }
+                    .into(),
+                );
+            }
+            _ => self.notice = Some(format!("Unknown command /{name}. Type /help.")),
+        }
+    }
+
+    fn cmd_add(&mut self, rest: &str) {
+        let mut parts = rest.split_whitespace();
+        let Some(first) = parts.next() else {
+            self.notice = Some("Usage: /add <account ID> [name]".into());
+            return;
+        };
+        let mut id_text = first.replace('-', "");
+        let mut name_parts = Vec::new();
+        for part in parts {
+            if id_text.len() < 16 {
+                id_text.push_str(&part.replace('-', ""));
+            } else {
+                name_parts.push(part);
+            }
+        }
+        let id: AccountId = match id_text.parse() {
+            Ok(id) => id,
+            Err(e) => {
+                self.notice = Some(format!("That isn't an account ID: {e}."));
+                return;
+            }
+        };
+        if id == self.identity.id {
+            self.notice = Some("That's your own account ID.".into());
+            return;
+        }
+        let mut name: String = name_parts
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME_CHARS)
+            .collect();
+        if name.is_empty() {
+            name = id.to_string();
+        }
+        let existed = self.contact_index(&id).is_some();
+        let index = self.add_contact(id, name.clone());
+        self.select(index);
+        if !existed {
+            self.system(
+                id,
+                format!("Added {name}. Run /verify to compare safety numbers."),
+            );
+        }
+    }
+
+    fn cmd_rename(&mut self, rest: &str) {
+        let name: String = rest
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME_CHARS)
+            .collect();
+        if name.is_empty() || self.current().is_none() {
+            self.notice = Some("Usage: /rename <name> (with a conversation open)".into());
+            return;
+        }
+        self.contacts[self.selected].name = name;
+        self.save();
+    }
+
+    fn cmd_remove(&mut self) {
+        let Some(contact) = self.current().cloned() else {
+            return;
+        };
+        self.contacts.remove(self.selected);
+        self.crypto.forget(&contact.id);
+        self.lines.remove(&contact.id);
+        self.unread.remove(&contact.id);
+        self.selected = self.selected.min(self.contacts.len().saturating_sub(1));
+        self.notice = Some(format!("Removed {} and forgot its session.", contact.name));
+        self.save();
+    }
+
+    fn cmd_verify(&mut self) {
+        let Some(contact) = self.current().cloned() else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        let Some(theirs) = contact.identity_key.as_deref().and_then(unb64_array::<32>) else {
+            self.system(
+                contact.id,
+                "Send or receive a message first, so this client has their identity key.",
+            );
+            return;
+        };
+        let number = safety_number(&self.identity.identity_key_bytes(), &theirs);
+        self.system(
+            contact.id,
+            format!("Safety number with {}: {number}. Compare it in person or over a channel you trust, then type /verified.", contact.name),
+        );
+    }
+
+    fn send_signal(&mut self, to: AccountId, content: Content) {
+        let reference = self.next_ref;
+        self.next_ref += 1;
+        if self.crypto.has_session(&to) {
+            self.encrypt_and_send(to, reference, &content);
+            self.save();
+        } else {
+            self.pending
+                .entry(to)
+                .or_default()
+                .push((reference, content));
+            if self.awaiting_bundle.insert(to) {
+                self.outbox.push(ClientMsg::FetchBundle { account_id: to });
+            }
+        }
+    }
+
+    fn name_of(&self, id: &AccountId) -> String {
+        self.contact_index(id)
+            .map(|i| self.contacts[i].name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn cmd_call(&mut self) {
+        let Some(peer) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        if !matches!(self.call, CallState::Idle) {
+            self.notice = Some("Already in a call. /hangup first.".into());
+            return;
+        }
+        let media = MediaKey::random();
+        let info = CallInfo {
+            peer,
+            call_id: *media.call_id(),
+            key: Zeroizing::new(*media.key_bytes()),
+            since: Instant::now(),
+        };
+        let offer = Content::CallOffer {
+            call: b64(&info.call_id),
+            key: b64(&info.key[..]),
+            sent_at: unix_now(),
+        };
+        self.call = CallState::Outgoing(info);
+        self.send_signal(peer, offer);
+        self.system(peer, "Calling… /hangup to cancel.");
+    }
+
+    fn cmd_answer(&mut self) {
+        let CallState::Incoming(info) = self.call.clone() else {
+            self.notice = Some("No incoming call.".into());
+            return;
+        };
+        let peer = info.peer;
+        let call = b64(&info.call_id);
+        self.call = CallState::Active(CallInfo {
+            since: Instant::now(),
+            ..info
+        });
+        self.send_signal(peer, Content::CallAnswer { call });
+        self.system(
+            peer,
+            "Call connected. /mute toggles your microphone, /hangup ends the call.",
+        );
+    }
+
+    pub fn hang_up(&mut self, reason: &str) {
+        let Some(info) = self.call.info().cloned() else {
+            self.notice = Some("No call to end.".into());
+            return;
+        };
+        self.call = CallState::Idle;
+        self.media_in.clear();
+        self.send_signal(
+            info.peer,
+            Content::CallEnd {
+                call: b64(&info.call_id),
+            },
+        );
+        self.system(info.peer, reason);
+    }
+
+    fn on_call_offer(&mut self, from: AccountId, call: &str, key: &str, sent_at: u64) {
+        let (Some(call_id), Some(key)) = (unb64_array::<16>(call), unb64_array::<32>(key)) else {
+            return;
+        };
+        if unix_now().saturating_sub(sent_at) > OFFER_MAX_AGE_SECS {
+            self.system(from, format!("Missed call from {}.", self.name_of(&from)));
+            return;
+        }
+        if !matches!(self.call, CallState::Idle) {
+            self.send_signal(
+                from,
+                Content::CallEnd {
+                    call: call.to_string(),
+                },
+            );
+            self.system(
+                from,
+                format!("{} called while you were busy.", self.name_of(&from)),
+            );
+            return;
+        }
+        self.call = CallState::Incoming(CallInfo {
+            peer: from,
+            call_id,
+            key: Zeroizing::new(key),
+            since: Instant::now(),
+        });
+        let name = self.name_of(&from);
+        self.system(
+            from,
+            format!("Incoming call from {name}. /answer or /hangup."),
+        );
+        self.notice = Some(format!(
+            "Incoming call from {name}: open the conversation and type /answer."
+        ));
+    }
+
+    fn on_call_answer(&mut self, from: AccountId, call: &str) {
+        if let CallState::Outgoing(info) = self.call.clone() {
+            if info.peer == from && b64(&info.call_id) == call {
+                self.call = CallState::Active(CallInfo {
+                    since: Instant::now(),
+                    ..info
+                });
+                self.system(
+                    from,
+                    "Call connected. /mute toggles your microphone, /hangup ends the call.",
+                );
+            }
+        }
+    }
+
+    fn on_call_end(&mut self, from: AccountId, call: &str) {
+        if self
+            .call
+            .info()
+            .is_some_and(|i| i.peer == from && b64(&i.call_id) == call)
+        {
+            self.call = CallState::Idle;
+            self.media_in.clear();
+            self.system(from, "Call ended.");
+        }
+    }
+
+    /// Gives up on calls nobody answered.
+    pub fn tick(&mut self) {
+        let ringing = match &self.call {
+            CallState::Outgoing(i) | CallState::Incoming(i) => i.since.elapsed() >= RING_TIMEOUT,
+            _ => false,
+        };
+        if ringing {
+            self.hang_up("No answer.");
+        }
+    }
+
+    fn cmd_voice_mask(&mut self, rest: &str) {
+        let names: Vec<&str> = VoiceMask::ALL.iter().map(|m| m.name()).collect();
+        match VoiceMask::parse(rest.trim()) {
+            Some(mask) => {
+                self.voice_mask = mask;
+                self.notice = Some(match mask {
+                    VoiceMask::Off => "Voice mask off: your real voice is sent.".into(),
+                    m => format!(
+                        "Voice mask: {}. Applied to voice messages and calls.",
+                        m.name()
+                    ),
+                });
+            }
+            None => {
+                self.notice = Some(format!(
+                    "Voice mask is {}. Use /voicemask {}.",
+                    self.voice_mask.name(),
+                    names.join("|")
+                ))
+            }
+        }
+    }
+
+    fn cmd_play(&mut self) {
+        let id = self.current().map(|c| c.id);
+        let clip = id.and_then(|id| self.lines.get(&id)).and_then(|l| {
+            l.iter()
+                .rev()
+                .find_map(|l| l.voice.as_ref().map(|v| v.clip.clone()))
+        });
+        match clip {
+            Some(clip) => self.play_requests.push(clip),
+            None => self.notice = Some("No voice message in this conversation.".into()),
+        }
+    }
+
+    fn cmd_verified(&mut self) {
+        let Some(contact) = self.current().cloned() else {
+            return;
+        };
+        if contact.identity_key.is_none() {
+            self.system(contact.id, "Run /verify first.");
+            return;
+        }
+        self.contacts[self.selected].verified = true;
+        self.system(
+            contact.id,
+            format!("{} is marked as verified.", contact.name),
+        );
+        self.save();
+    }
+}
+
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::AccountKey;
+
+    fn chat() -> Chat {
+        Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap()
+    }
+
+    #[test]
+    fn add_parses_ids_with_spaces_and_names() {
+        let mut c = chat();
+        let other = AccountKey::generate().identity().id;
+        let spaced = other.to_string().replace('-', " ");
+        c.submit(&format!("/add {spaced} Bob Smith"));
+        assert_eq!(c.contacts.len(), 1);
+        assert_eq!(c.contacts[0].name, "Bob Smith");
+        assert_eq!(c.contacts[0].id, other);
+        c.submit(&format!("/add {other}"));
+        assert_eq!(c.contacts.len(), 1);
+    }
+
+    #[test]
+    fn bad_input_gives_a_notice() {
+        let mut c = chat();
+        c.submit("/add nope");
+        assert!(c.notice.as_deref().unwrap().contains("isn't an account ID"));
+        c.submit("hello");
+        assert!(c.notice.as_deref().unwrap().contains("Add a contact first"));
+        c.submit(&format!("/add {}", c.identity.id));
+        assert!(c.contacts.is_empty());
+        c.submit("/frobnicate");
+        assert!(c.notice.as_deref().unwrap().contains("Unknown command"));
+    }
+
+    #[test]
+    fn first_message_waits_for_a_bundle() {
+        let mut c = chat();
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} bob"));
+        c.submit("hi");
+        c.submit("there");
+        let fetches = c
+            .outbox
+            .iter()
+            .filter(|m| matches!(m, ClientMsg::FetchBundle { .. }))
+            .count();
+        assert_eq!(fetches, 1);
+        c.on_net(NetEvent::Message(ServerMsg::Bundle {
+            account_id: other,
+            bundle: None,
+        }));
+        let lines = &c.lines[&other];
+        assert_eq!(
+            lines.iter().filter(|l| l.kind == LineKind::Failed).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn voice_mask_command() {
+        let mut c = chat();
+        c.submit("/voicemask deep");
+        assert_eq!(c.voice_mask, VoiceMask::Deep);
+        c.submit("/voicemask nonsense");
+        assert_eq!(c.voice_mask, VoiceMask::Deep);
+        assert!(c.notice.as_deref().unwrap().contains("off|deep|high|robot"));
+        c.submit("/voicemask off");
+        assert_eq!(c.voice_mask, VoiceMask::Off);
+    }
+}

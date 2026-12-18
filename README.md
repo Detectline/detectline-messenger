@@ -1,0 +1,216 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Detectline Messenger" width="420">
+</p>
+
+<h3 align="center">Say it. Nobody else hears it.</h3>
+
+<p align="center">
+  An end-to-end encrypted chat for the terminal.<br>
+  No email, no phone number, no history on any server. Your account is a key, and only you hold it.
+</p>
+
+<p align="center">
+  <a href="#get-started">Get started</a>
+  &nbsp;&nbsp;
+  <a href="#how-it-works">How it works</a>
+  &nbsp;&nbsp;
+  <a href="SECURITY.md">Security</a>
+  &nbsp;&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+<br>
+
+## Why
+
+Most messengers know who you are before you send a word: a phone number, an email, a contact list. Detectline Messenger starts from the other end. It asks for nothing, keeps nothing it doesn't have to, and is built so that the server couldn't read your messages even if it wanted to.
+
+- **No sign-up data.** You get a random account key. That key is your login. There is no username, email, phone number or recovery address.
+- **End-to-end encrypted.** Messages are encrypted on your machine with the Double Ratchet (Olm, via the audited [vodozemac](https://github.com/matrix-org/vodozemac) library). The relay only ever sees ciphertext.
+- **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
+- **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
+- **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
+- **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
+- **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
+- **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
+- **Tor built in.** The client carries its own Tor (Arti), so your IP address stays hidden without installing anything else. Relays can run as onion services.
+- **Mixnet mode.** For the strongest protection against traffic analysis, route through the Nym mixnet with `dlm-nym`.
+
+## Get started
+
+You need [Rust](https://rustup.rs) 1.96 or newer and [CMake](https://cmake.org) (to build the Opus voice codec). On Linux, also install the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
+
+```bash
+git clone https://github.com/Detectline/detectline-messenger
+cd detectline-messenger
+cargo build --release
+```
+
+Run a relay (or use one someone you trust runs):
+
+```bash
+./target/release/dlm-relay --listen 127.0.0.1:7700
+```
+
+Start the client and create an account:
+
+```bash
+./target/release/dlm --relay ws://127.0.0.1:7700
+```
+
+1. Choose **Create account**. Write the account key down and keep it somewhere safe. It is shown once, and nobody can recover it for you.
+2. Share your **account ID** (the short code at the top, like `K7QD-M2XA-9FZB-W4RT`) with the people you want to talk to.
+3. Add a contact with `/add <account ID> <name>` and start typing.
+4. Next time, choose **Log in** and paste your account key.
+
+Put the relay behind TLS (a reverse proxy such as Caddy or nginx) and connect with `wss://` in production. The client uses rustls and prefers the post-quantum hybrid key exchange (X25519MLKEM768) when the server supports it.
+
+### Tor
+
+The client connects through its built-in Tor by default, so the relay never sees your IP address. The first start takes a little longer while it joins the Tor network. Relays on `localhost` are reached directly.
+
+Run the relay as an onion service, so neither side learns where the other is:
+
+```bash
+dlm-relay --onion-dir ./relay-onion --onion-only
+# prints: dlm-relay onion address: ws://<address>.onion
+dlm --relay ws://<address>.onion
+```
+
+The onion keys stay in `--onion-dir`, so the address doesn't change between restarts. Connections to an onion address are end-to-end encrypted by Tor, so `ws://` is fine there.
+
+Prefer your own Tor or another proxy? Use `--proxy socks5h://127.0.0.1:9050`; `socks5h` resolves host names through the proxy, so DNS never leaves it. `--no-tor` connects directly and shows your IP address to the relay.
+
+### Nym mixnet
+
+Tor hides your IP address, but someone watching traffic going in and out at the same moment can still try to match them up. The [Nym](https://nym.com) mixnet makes that much harder: packets are mixed, delayed and padded with constant cover traffic.
+
+`dlm-nym` is a small local SOCKS5 bridge into the mixnet. It's built on its own, because the Nym SDK and the client's embedded Tor link different SQLite versions:
+
+```bash
+cargo build --release --manifest-path crates/nym-bridge/Cargo.toml
+./crates/nym-bridge/target/release/dlm-nym          # prints: dlm-nym ready: socks5h://127.0.0.1:1090
+dlm --relay wss://relay.example.org --nym
+```
+
+Host names are resolved through the mixnet too. Traffic leaves the mixnet at a Nym exit gateway, so the relay needs a public address (onion addresses don't work here). Messages take a few seconds longer; live calls work better over Tor.
+
+### Leave no trace
+
+```bash
+dlm --relay wss://relay.example.org --ephemeral
+```
+
+With `--ephemeral` nothing is written to disk. Sessions and contacts are gone when you quit, and messages that arrive while you're offline can only be read by the session that was running when they were sent.
+
+## Using the client
+
+| Key or command             | What it does                                                        |
+| -------------------------- | ------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`        | Next / previous conversation                                        |
+| `Enter`                    | Send the message                                                    |
+| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels |
+| `/play`                    | Play the last voice message in the conversation                     |
+| `/call` / `/answer`        | Call the open contact / answer an incoming call                     |
+| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                   |
+| `/hangup` / `/mute`        | End or decline a call / mute your microphone                        |
+| `/add <account ID> [name]` | Add a contact                                                       |
+| `/rename <name>`           | Rename the open contact                                             |
+| `/remove`                  | Remove the open contact and forget its session                      |
+| `/verify`                  | Show the safety number to compare with your contact                 |
+| `/verified`                | Mark the open contact as verified after comparing the safety number |
+| `/id`                      | Show your account ID                                                |
+| `/clear`                   | Clear the open conversation from the screen                         |
+| `/burn`                    | Delete your vault from this machine and quit                        |
+| `/quit` or `Ctrl+C`        | Quit                                                                |
+
+**Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact logs in on a new device, the client tells you.
+
+## How it works
+
+```
+┌──────────────┐        wss:// (or Tor)        ┌──────────────┐        wss:// (or Tor)        ┌──────────────┐
+│   dlm (you)  │ ── padded, encrypted frames ─▶│  dlm-relay   │◀── padded, encrypted frames ── │ dlm (friend) │
+│ keys + vault │                                │  RAM only    │                                │ keys + vault │
+└──────────────┘                                └──────────────┘                                └──────────────┘
+```
+
+### Accounts
+
+- The **account key** is 32 random bytes from the operating system's secure random generator, shown as 56 base32 characters in groups of four. The last characters are a checksum, so a typo is caught before you log in.
+- Your long-term **Ed25519 identity key** is derived from the account key with HKDF-SHA256. The same account key always gives the same identity, so you can log in from any machine.
+- Your **account ID** is the first 80 bits of the SHA-256 hash of your identity public key, as 16 base32 characters. It is safe to share; it reveals nothing about the key.
+
+### Logging in
+
+The relay sends a random 32-byte challenge. The client signs it, with a domain separation label, using the identity key. The relay checks the signature against the public key, and that the public key hashes to the claimed account ID. No password or key ever crosses the network.
+
+### Sessions and messages
+
+- Each client runs an Olm account (Curve25519 identity key, Ed25519 signing key, one-time keys). The client signs these keys with its long-term identity key and publishes the bundle to the relay, so a contact can check that the bundle really belongs to your account ID.
+- To message someone for the first time, the client fetches their bundle, verifies the signature, claims one of their one-time keys and opens an Olm session (X3DH followed by the Double Ratchet).
+- The first message carries the sender's account ID, identity public key and a signature binding them to the session key, all inside the ciphertext. The relay doesn't see who a message is from in the envelope.
+- Every frame on the wire, in both directions, is padded to a multiple of 1 KiB, so message length doesn't show what you said.
+
+### Calls
+
+- The caller sends a random 256-bit call key and call ID inside an end-to-end encrypted Olm message. Offers older than a minute are treated as missed calls.
+- Audio is Opus at a constant 12 kbit/s. Every 60 ms the client sends one packet holding three 20 ms frames, sealed with XChaCha20-Poly1305 under the call key (the call ID as associated data). Every packet is the same size and they keep flowing while you're silent or muted, so the relay can't tell when anyone speaks.
+- Packets travel through the relay as real-time streams: forwarded only while the recipient is online and never stored. There is no WebRTC or direct connection, so no IP address ever reaches the other side.
+- A small jitter buffer reorders packets and Opus conceals lost ones. Over Tor expect around half a second to a second of delay.
+
+### Voice masking
+
+- The mask runs on your machine, on the raw audio, before it's encoded and encrypted. Nobody else ever receives your real voice.
+- `deep` and `high` shift pitch by five semitones down or up with a streaming pitch shifter (two crossfaded read heads over a delay line), which moves formants along with the pitch. `robot` shifts down three semitones and adds a 60 Hz ring modulator.
+- It applies to voice messages and to calls, and can be changed in the middle of a call. The status bar shows the active mask.
+
+### The relay
+
+- Holds key bundles and mailboxes in memory only. Restarting it erases everything.
+- Forwards call audio only to connected accounts and never stores it.
+- Delivers a message immediately if the recipient is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per account) and deletes it as soon as it's delivered.
+- Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
+- Limits connection, message and key-fetch rates per connection.
+
+### The vault
+
+- Stores your Olm account, sessions and contacts. Never your messages.
+- Encrypted with XChaCha20-Poly1305 using a key derived from your account key with HKDF-SHA256. A fresh random nonce is used on every save, and the file is replaced atomically.
+- The file name is a hash of your account ID, so it doesn't reveal who it belongs to.
+- Secrets in memory are wiped (zeroized) when they are no longer needed, and core dumps are turned off on Linux and macOS so keys can't end up in a crash file.
+- On Linux and macOS the vault is readable only by you (`0600`). On Windows it lives in your user profile (`%LOCALAPPDATA%\detectline-messenger`).
+
+## Project layout
+
+| Path                | What it is                                                                     |
+| ------------------- | ------------------------------------------------------------------------------ |
+| `crates/proto`      | Wire protocol shared by the client and the relay: frames, padding, account IDs |
+| `crates/relay`      | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
+| `crates/client`     | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
+| `crates/nym-bridge` | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
+
+Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
+
+## What it doesn't protect against
+
+No tool protects everything. Know the limits before you rely on it:
+
+- **The relay sees connections.** It knows which account is connected, when, and how much traffic flows. With the built-in Tor (the default) it doesn't learn your IP address.
+- **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them. `--nym` makes this much harder.
+- **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
+- **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
+- **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
+- **Your voice can give you away.** Calls and voice messages hide your network identity. `/voicemask` makes casual recognition much harder, but a pitch shift can be partly undone by someone who knows what they're doing, and your accent, words and way of speaking stay the same. If your voice must not be recognized, type instead.
+- **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
+- **Not independently audited.** vodozemac has been audited; this application has not.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.
+
+## Contributing
+
+Pull requests go to the `development` branch, never to `main`. Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` before you open one. [CONTRIBUTING.md](CONTRIBUTING.md) has the details.
+
+## License
+
+[MIT](LICENSE)
