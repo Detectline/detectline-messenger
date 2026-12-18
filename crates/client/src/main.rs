@@ -117,9 +117,11 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
     let (event_tx, mut event_rx) = mpsc::channel(256);
     let mut outbox: Option<mpsc::Sender<dlm_proto::ClientMsg>> = None;
 
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
         terminal.draw(|f| ui.draw(f))?;
         tokio::select! {
+            _ = tick.tick() => ui.tick(),
             ev = input.next() => match ev {
                 Some(Ok(ev)) => match ui.handle(ev) {
                     Action::Quit => break,
@@ -153,6 +155,12 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
             if let Some(tx) = &outbox {
                 for msg in chat.outbox.drain(..) {
                     let _ = tx.try_send(msg);
+                }
+            }
+            for clip in chat.play_requests.drain(..) {
+                match dlm::voice::codec::decode_clip(&clip) {
+                    Ok(samples) => dlm::voice::audio::play(samples),
+                    Err(e) => chat.notice = Some(format!("Can't play that voice message: {e}")),
                 }
             }
             if chat.quit {

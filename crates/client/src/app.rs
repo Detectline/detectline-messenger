@@ -1,11 +1,12 @@
 //! Chat state and logic, independent of the terminal.
 
 use crate::account::Identity;
-use crate::crypto::{Crypto, CryptoError};
+use crate::crypto::{Content, Crypto, CryptoError};
 use crate::net::NetEvent;
 use crate::safety::safety_number;
 use crate::vault::{Contact, Vault, VaultData};
-use dlm_proto::encoding::unb64_array;
+use crate::voice::codec::MAX_CLIP_MS;
+use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -23,11 +24,23 @@ pub enum LineKind {
 }
 
 #[derive(Clone, Debug)]
+pub struct Voice {
+    pub clip: Arc<Vec<u8>>,
+    pub millis: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct Line {
     pub kind: LineKind,
     pub text: String,
     pub time: String,
+    pub voice: Option<Voice>,
     reference: Option<u64>,
+}
+
+pub fn voice_label(millis: u32) -> String {
+    let secs = millis.div_ceil(1000);
+    format!("voice message {}:{:02}", secs / 60, secs % 60)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,7 +64,8 @@ pub struct Chat {
     pub notice: Option<String>,
     pub outbox: Vec<ClientMsg>,
     pub quit: bool,
-    pending: HashMap<AccountId, Vec<(u64, String)>>,
+    pending: HashMap<AccountId, Vec<(u64, Content)>>,
+    pub play_requests: Vec<Arc<Vec<u8>>>,
     awaiting_bundle: HashSet<AccountId>,
     in_flight: HashMap<u64, AccountId>,
     next_ref: u64,
@@ -80,6 +94,7 @@ impl Chat {
             outbox: Vec::new(),
             quit: false,
             pending: HashMap::new(),
+            play_requests: Vec::new(),
             awaiting_bundle: HashSet::new(),
             in_flight: HashMap::new(),
             next_ref: 1,
@@ -110,6 +125,7 @@ impl Chat {
             kind: LineKind::System,
             text: text.into(),
             time: now(),
+            voice: None,
             reference: None,
         });
     }
@@ -249,10 +265,24 @@ impl Chat {
                 if new_device {
                     self.system(incoming.from, format!("{name} logged in on a new device. Its keys are signed by their account."));
                 }
+                let (text, voice) = match incoming.content {
+                    Content::Text { body } => (body, None),
+                    Content::Voice { clip, millis } => match unb64(&clip) {
+                        Some(clip) if millis <= MAX_CLIP_MS + 1000 => (
+                            voice_label(millis),
+                            Some(Voice {
+                                clip: Arc::new(clip),
+                                millis,
+                            }),
+                        ),
+                        _ => ("an unreadable voice message".into(), None),
+                    },
+                };
                 self.lines.entry(incoming.from).or_default().push(Line {
                     kind: LineKind::Received,
-                    text: incoming.body,
+                    text,
                     time: now(),
+                    voice,
                     reference: None,
                 });
                 if self.current().map(|c| c.id) != Some(incoming.from) {
@@ -281,8 +311,8 @@ impl Chat {
                     self.contacts[i].identity_key = Some(b.identity_key);
                     self.contacts[i].curve_key = Some(b.curve_key);
                 }
-                for (reference, text) in waiting {
-                    self.encrypt_and_send(id, reference, &text);
+                for (reference, content) in waiting {
+                    self.encrypt_and_send(id, reference, &content);
                 }
                 self.save();
             }
@@ -299,8 +329,8 @@ impl Chat {
         }
     }
 
-    fn encrypt_and_send(&mut self, to: AccountId, reference: u64, text: &str) {
-        match self.crypto.encrypt(&self.identity, &to, text) {
+    fn encrypt_and_send(&mut self, to: AccountId, reference: u64, content: &Content) {
+        match self.crypto.encrypt(&self.identity, &to, content) {
             Ok(ciphertext) => {
                 self.in_flight.insert(reference, to);
                 self.outbox.push(ClientMsg::Send {
@@ -318,19 +348,49 @@ impl Chat {
     }
 
     fn send_text(&mut self, to: AccountId, text: String) {
+        self.send_content(to, Content::text(text.clone()), text, None);
+    }
+
+    pub fn submit_voice(&mut self, clip: Vec<u8>, millis: u32) {
+        let Some(to) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation before recording.".into());
+            return;
+        };
+        let content = Content::Voice {
+            clip: b64(&clip),
+            millis,
+        };
+        let voice = Voice {
+            clip: Arc::new(clip),
+            millis,
+        };
+        self.send_content(to, content, voice_label(millis), Some(voice));
+    }
+
+    fn send_content(
+        &mut self,
+        to: AccountId,
+        content: Content,
+        text: String,
+        voice: Option<Voice>,
+    ) {
         let reference = self.next_ref;
         self.next_ref += 1;
         self.lines.entry(to).or_default().push(Line {
             kind: LineKind::Pending,
-            text: text.clone(),
+            text,
             time: now(),
+            voice,
             reference: Some(reference),
         });
         if self.crypto.has_session(&to) {
-            self.encrypt_and_send(to, reference, &text);
+            self.encrypt_and_send(to, reference, &content);
             self.save();
         } else {
-            self.pending.entry(to).or_default().push((reference, text));
+            self.pending
+                .entry(to)
+                .or_default()
+                .push((reference, content));
             if self.awaiting_bundle.insert(to) {
                 self.outbox.push(ClientMsg::FetchBundle { account_id: to });
             }
@@ -385,6 +445,7 @@ impl Chat {
             }
             "quit" | "exit" => self.quit = true,
             "help" => self.system_here(HELP),
+            "play" => self.cmd_play(),
             _ => self.notice = Some(format!("Unknown command /{name}. Type /help.")),
         }
     }
@@ -481,6 +542,19 @@ impl Chat {
         );
     }
 
+    fn cmd_play(&mut self) {
+        let id = self.current().map(|c| c.id);
+        let clip = id.and_then(|id| self.lines.get(&id)).and_then(|l| {
+            l.iter()
+                .rev()
+                .find_map(|l| l.voice.as_ref().map(|v| v.clip.clone()))
+        });
+        match clip {
+            Some(clip) => self.play_requests.push(clip),
+            None => self.notice = Some("No voice message in this conversation.".into()),
+        }
+    }
+
     fn cmd_verified(&mut self) {
         let Some(contact) = self.current().cloned() else {
             return;
@@ -498,7 +572,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /id · /clear · /burn (delete this account's vault and quit) · /quit. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
 
 #[cfg(test)]
 mod tests {

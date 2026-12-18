@@ -9,3 +9,4 @@ pub mod safety;
 pub mod tor;
 pub mod tui;
 pub mod vault;
+pub mod voice;
