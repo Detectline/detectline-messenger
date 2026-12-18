@@ -4,11 +4,11 @@ Thanks for helping out. This is a privacy tool, so every change is held to one q
 
 ## Branches
 
-| Branch        | What it is                                          | Who writes to it                           |
-| ------------- | --------------------------------------------------- | ------------------------------------------ |
-| `main`        | The released code.                                  | Only maintainers, by merging `development` |
+| Branch        | What it is                                           | Who writes to it                           |
+| ------------- | ---------------------------------------------------- | ------------------------------------------ |
+| `main`        | The released code.                                   | Only maintainers, by merging `development` |
 | `development` | The next release. Every pull request is merged here. | Maintainers, by merging pull requests      |
-| your branch   | One change: a fix, a feature or a doc update.       | You                                        |
+| your branch   | One change: a fix, a feature or a doc update.        | You                                        |
 
 1. Branch off `development`: `git switch -c fix/vault-nonce origin/development`.
 2. Open a pull request into **`development`**. Pull requests into `main` are closed.
@@ -21,7 +21,7 @@ Name branches with a prefix: `feat/…`, `fix/…`, `docs/…` or `chore/…`.
 
 ## Setup
 
-You need Rust 1.96 or newer ([rustup](https://rustup.rs)).
+You need Rust 1.96 or newer ([rustup](https://rustup.rs)) and CMake. On Linux, also install the ALSA headers (`libasound2-dev`).
 
 ```bash
 cargo build

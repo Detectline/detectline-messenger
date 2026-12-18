@@ -178,3 +178,43 @@ async fn offline_message_arrives_after_restart_with_vault() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn voice_message_arrives_and_decodes() {
+    use dlm::voice::codec::{decode_clip, encode_clip};
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice_id, bob_id) = (alice.identity.id, bob.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+
+    let samples: Vec<f32> = (0..16_000 * 15)
+        .map(|i| (i as f32 * 0.05).sin() * 0.4)
+        .collect();
+    let (clip, millis) = encode_clip(&samples).unwrap();
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit_voice(clip.clone(), millis);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[1].chat
+            .lines
+            .get(&alice_id)
+            .is_some_and(|l| l.iter().any(|l| l.voice.is_some()))
+    })
+    .await;
+    let line = bob.chat.lines[&alice_id]
+        .iter()
+        .find(|l| l.voice.is_some())
+        .unwrap();
+    let voice = line.voice.as_ref().unwrap();
+    assert_eq!(voice.millis, 15_000);
+    assert_eq!(*voice.clip, clip);
+    assert_eq!(decode_clip(&voice.clip).unwrap().len(), 16_000 * 15);
+    bob.chat.select(0);
+    bob.chat.submit("/play");
+    assert_eq!(bob.chat.play_requests.len(), 1);
+}

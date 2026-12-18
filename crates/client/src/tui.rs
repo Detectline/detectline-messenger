@@ -2,6 +2,8 @@
 
 use crate::account::AccountKey;
 use crate::app::{Chat, LineKind, Status, MAX_MESSAGE_CHARS};
+use crate::voice::audio::Recorder;
+use crate::voice::codec::{encode_clip, MAX_CLIP_MS};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -10,6 +12,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 const ACCENT: Color = Color::Rgb(167, 139, 250);
@@ -39,6 +42,7 @@ pub struct Ui {
     pub input: String,
     pub scroll: usize,
     pub relay: String,
+    pub recording: Option<(Recorder, Instant)>,
 }
 
 pub enum Action {
@@ -54,6 +58,38 @@ impl Ui {
             input: String::new(),
             scroll: 0,
             relay,
+            recording: None,
+        }
+    }
+
+    pub fn toggle_recording(&mut self) {
+        let Screen::Chat(chat) = &mut self.screen else {
+            return;
+        };
+        match self.recording.take() {
+            None => match Recorder::start() {
+                Ok(r) => self.recording = Some((r, Instant::now())),
+                Err(e) => chat.notice = Some(format!("Can't record: {e}")),
+            },
+            Some((recorder, _)) => {
+                let samples = recorder.stop();
+                match encode_clip(&samples) {
+                    Ok((clip, millis)) if millis >= 200 => chat.submit_voice(clip, millis),
+                    Ok(_) => chat.notice = Some("Too short to send.".into()),
+                    Err(e) => chat.notice = Some(format!("Couldn't encode the recording: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Sends the recording when it reaches the length limit.
+    pub fn tick(&mut self) {
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|(_, started)| started.elapsed().as_millis() as u32 >= MAX_CLIP_MS)
+        {
+            self.toggle_recording();
         }
     }
 
@@ -145,6 +181,15 @@ impl Ui {
                 },
                 _ => {}
             },
+            Screen::Chat(_)
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('r') =>
+            {
+                self.toggle_recording();
+            }
+            Screen::Chat(_) if self.recording.is_some() && key.code == KeyCode::Esc => {
+                self.recording = None;
+            }
             Screen::Chat(chat) => match key.code {
                 KeyCode::Enter => {
                     let text = std::mem::take(&mut self.input);
@@ -262,10 +307,26 @@ impl Ui {
             f.set_cursor_position((x, y));
         }
 
-        let footer = match &chat.notice {
-            Some(n) => Line::from(Span::styled(n.as_str(), Style::new().fg(ACCENT_2))),
-            None => Line::from(Span::styled(
-                "Enter send · Tab switch · PgUp/PgDn scroll · /help · Ctrl+C quit",
+        let footer = match (&self.recording, &chat.notice) {
+            (Some((_, started)), _) => {
+                let secs = started.elapsed().as_secs();
+                Line::from(vec![
+                    Span::styled(
+                        "● recording ",
+                        Style::new().fg(DANGER).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!(
+                        "{}:{:02} / 0:{:02}",
+                        secs / 60,
+                        secs % 60,
+                        MAX_CLIP_MS / 1000
+                    )),
+                    Span::styled("  Ctrl+R send · Esc cancel", Style::new().fg(MUTED)),
+                ])
+            }
+            (None, Some(n)) => Line::from(Span::styled(n.as_str(), Style::new().fg(ACCENT_2))),
+            (None, None) => Line::from(Span::styled(
+                "Enter send · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+C quit",
                 Style::new().fg(MUTED),
             )),
         };
@@ -323,7 +384,14 @@ impl Ui {
                         format!("{}: ", contact.name),
                         Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(l.text.as_str()),
+                    Span::styled(
+                        text_of(l),
+                        if l.voice.is_some() {
+                            Style::new().fg(ACCENT_2)
+                        } else {
+                            Style::new()
+                        },
+                    ),
                 ]),
                 kind => {
                     let (state, color) = match kind {
@@ -337,7 +405,14 @@ impl Ui {
                             "You: ",
                             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
                         ),
-                        Span::raw(l.text.as_str()),
+                        Span::styled(
+                            text_of(l),
+                            if l.voice.is_some() {
+                                Style::new().fg(ACCENT_2)
+                            } else {
+                                Style::new()
+                            },
+                        ),
                         Span::styled(state, Style::new().fg(color)),
                     ])
                 }
@@ -545,4 +620,11 @@ fn draw_contacts(f: &mut Frame, chat: &Chat, area: Rect) {
         state.select(Some(chat.selected));
     }
     f.render_stateful_widget(list, area, &mut state);
+}
+
+fn text_of(l: &crate::app::Line) -> String {
+    match &l.voice {
+        Some(_) => format!("♪ {} (/play)", l.text),
+        None => l.text.clone(),
+    }
 }

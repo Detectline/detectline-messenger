@@ -12,6 +12,8 @@ name = "dlm"
 path = "src/main.rs"
 
 [dependencies]
+cpal = "0.18"
+opus = "0.4"
 arti-client.workspace = true
 tor-rtcompat.workspace = true
 tempfile = "3"

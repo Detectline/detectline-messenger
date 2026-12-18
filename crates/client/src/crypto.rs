@@ -30,18 +30,32 @@ pub enum CryptoError {
     Impostor,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Content {
+    Text { body: String },
+    Voice { clip: String, millis: u32 },
+}
+
+impl Content {
+    pub fn text(body: impl Into<String>) -> Self {
+        Self::Text { body: body.into() }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Payload {
     from: AccountId,
     identity_key: String,
     curve_key: String,
     binding: String,
-    body: String,
+    #[serde(flatten)]
+    content: Content,
 }
 
 pub struct Incoming {
     pub from: AccountId,
-    pub body: String,
+    pub content: Content,
     pub identity_key: String,
     pub curve_key: String,
 }
@@ -216,7 +230,7 @@ impl Crypto {
         &mut self,
         identity: &Identity,
         to: &AccountId,
-        body: &str,
+        content: &Content,
     ) -> Result<String, CryptoError> {
         let curve_key = self.curve_key();
         let curve_bytes = unb64_array::<32>(&curve_key).ok_or(CryptoError::Malformed)?;
@@ -225,7 +239,7 @@ impl Crypto {
             identity_key: identity.identity_key(),
             binding: identity.sign(&binding_message(&identity.id, &curve_bytes)),
             curve_key,
-            body: body.to_owned(),
+            content: content.clone(),
         };
         let plaintext = zeroize::Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|_| CryptoError::Malformed)?,
@@ -326,7 +340,7 @@ fn open(plain: &[u8], session_curve: &str) -> Result<Incoming, CryptoError> {
     .map_err(|_| CryptoError::Impostor)?;
     Ok(Incoming {
         from: payload.from,
-        body: payload.body,
+        content: payload.content,
         identity_key: payload.identity_key,
         curve_key: payload.curve_key,
     })
@@ -362,21 +376,38 @@ mod tests {
         connect(&mut alice, &mut bob);
         let c1 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, "hi bob")
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("hi bob"))
             .unwrap();
         let got = bob.crypto.decrypt(&c1).unwrap();
-        assert_eq!((got.from, got.body.as_str()), (alice.identity.id, "hi bob"));
+        assert_eq!(
+            (got.from, got.content),
+            (alice.identity.id, Content::text("hi bob"))
+        );
         let c2 = bob
             .crypto
-            .encrypt(&bob.identity, &alice.identity.id, "hi alice")
+            .encrypt(
+                &bob.identity,
+                &alice.identity.id,
+                &Content::text("hi alice"),
+            )
             .unwrap();
-        assert_eq!(alice.crypto.decrypt(&c2).unwrap().body, "hi alice");
+        assert_eq!(
+            alice.crypto.decrypt(&c2).unwrap().content,
+            Content::text("hi alice")
+        );
         for i in 0..5 {
             let c = alice
                 .crypto
-                .encrypt(&alice.identity, &bob.identity.id, &format!("m{i}"))
+                .encrypt(
+                    &alice.identity,
+                    &bob.identity.id,
+                    &Content::text(format!("m{i}")),
+                )
                 .unwrap();
-            assert_eq!(bob.crypto.decrypt(&c).unwrap().body, format!("m{i}"));
+            assert_eq!(
+                bob.crypto.decrypt(&c).unwrap().content,
+                Content::text(format!("m{i}"))
+            );
         }
     }
 
@@ -386,17 +417,17 @@ mod tests {
         connect(&mut alice, &mut bob);
         let c1 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, "once")
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("once"))
             .unwrap();
         bob.crypto.decrypt(&c1).unwrap();
         let c2 = bob
             .crypto
-            .encrypt(&bob.identity, &alice.identity.id, "ok")
+            .encrypt(&bob.identity, &alice.identity.id, &Content::text("ok"))
             .unwrap();
         alice.crypto.decrypt(&c2).unwrap();
         let c3 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, "twice?")
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("twice?"))
             .unwrap();
         bob.crypto.decrypt(&c3).unwrap();
         assert!(bob.crypto.decrypt(&c3).is_err());
@@ -427,7 +458,7 @@ mod tests {
             binding: mallory
                 .identity
                 .sign(&binding_message(&alice.identity.id, &curve)),
-            body: "I'm Alice".into(),
+            content: Content::text("I'm Alice"),
         };
         let entry = mallory
             .crypto
@@ -454,16 +485,19 @@ mod tests {
         connect(&mut alice, &mut bob);
         let c1 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, "before")
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("before"))
             .unwrap();
         bob.crypto.decrypt(&c1).unwrap();
         let json = serde_json::to_vec(&bob.crypto.state()).unwrap();
         bob.crypto = Crypto::from_state(serde_json::from_slice(&json).unwrap());
         let c2 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, "after")
+            .encrypt(&alice.identity, &bob.identity.id, &Content::text("after"))
             .unwrap();
-        assert_eq!(bob.crypto.decrypt(&c2).unwrap().body, "after");
+        assert_eq!(
+            bob.crypto.decrypt(&c2).unwrap().content,
+            Content::text("after")
+        );
     }
 
     #[test]
@@ -477,8 +511,15 @@ mod tests {
             .unwrap();
         let c = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, "via fallback")
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &Content::text("via fallback"),
+            )
             .unwrap();
-        assert_eq!(bob.crypto.decrypt(&c).unwrap().body, "via fallback");
+        assert_eq!(
+            bob.crypto.decrypt(&c).unwrap().content,
+            Content::text("via fallback")
+        );
     }
 }

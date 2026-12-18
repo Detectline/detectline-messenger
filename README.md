@@ -30,11 +30,12 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
+- **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Tor built in.** The client carries its own Tor (Arti), so your IP address stays hidden without installing anything else. Relays can run as onion services.
 
 ## Get started
 
-You need [Rust](https://rustup.rs) 1.96 or newer.
+You need [Rust](https://rustup.rs) 1.96 or newer and [CMake](https://cmake.org) (to build the Opus voice codec). On Linux, also install the ALSA headers (`libasound2-dev` on Debian and Ubuntu).
 
 ```bash
 git clone https://github.com/Detectline/detectline-messenger
@@ -91,6 +92,8 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | -------------------------- | ------------------------------------------------------------------- |
 | `Tab` / `Shift+Tab`        | Next / previous conversation                                        |
 | `Enter`                    | Send the message                                                    |
+| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels |
+| `/play`                    | Play the last voice message in the conversation                     |
 | `/add <account ID> [name]` | Add a contact                                                       |
 | `/rename <name>`           | Rename the open contact                                             |
 | `/remove`                  | Remove the open contact and forget its session                      |
