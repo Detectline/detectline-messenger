@@ -1,0 +1,146 @@
+use clap::Parser;
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, EventStream};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use dlm::app::Chat;
+use dlm::net::{self, NetConfig};
+use dlm::tui::{Action, Screen, Ui};
+use dlm::vault::Vault;
+use futures_util::StreamExt;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use std::io::{self, Stdout};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// End-to-end encrypted chat for the terminal. No email, no phone number, no logs.
+#[derive(Parser)]
+#[command(name = "dlm", version, about)]
+struct Args {
+    /// Relay address, ws:// or wss://
+    #[arg(long, env = "DLM_RELAY")]
+    relay: String,
+
+    /// SOCKS5 proxy, e.g. socks5h://127.0.0.1:9050 for Tor. Host names are resolved by the proxy.
+    #[arg(long, env = "DLM_PROXY")]
+    proxy: Option<String>,
+
+    /// Write nothing to disk: no vault, no contacts, no sessions kept after you quit.
+    #[arg(long)]
+    ephemeral: bool,
+
+    /// Folder for the encrypted vault (default: the OS's local data folder).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+}
+
+type Term = Terminal<CrosstermBackend<Stdout>>;
+
+fn setup() -> io::Result<Term> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    Terminal::new(CrosstermBackend::new(io::stdout()))
+}
+
+fn restore() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let cfg = NetConfig {
+        relay: args.relay.clone(),
+        proxy: args.proxy.clone(),
+    };
+    net::check_config(&cfg)?;
+    if cfg.relay.starts_with("ws://") && !is_local_or_onion(&cfg.relay) {
+        eprintln!("Warning: ws:// is unencrypted on the wire. Messages stay end-to-end encrypted, but use wss:// or Tor to hide metadata.");
+    }
+    let data_dir = match (&args.data_dir, args.ephemeral) {
+        (_, true) => None,
+        (Some(d), false) => Some(d.clone()),
+        (None, false) => Some(
+            Vault::default_dir()
+                .ok_or_else(|| anyhow::anyhow!("no data folder; use --data-dir or --ephemeral"))?,
+        ),
+    };
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        default_hook(info);
+    }));
+
+    let mut terminal = setup()?;
+    let result = run(&mut terminal, cfg, data_dir).await;
+    let _ = terminal.clear();
+    restore();
+    result
+}
+
+fn is_local_or_onion(relay: &str) -> bool {
+    let host = relay
+        .trim_start_matches("ws://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default();
+    host == "localhost" || host == "127.0.0.1" || host.ends_with(".onion")
+}
+
+async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let mut ui = Ui::new(cfg.relay.clone());
+    let mut input = EventStream::new();
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let mut outbox: Option<mpsc::Sender<dlm_proto::ClientMsg>> = None;
+
+    loop {
+        terminal.draw(|f| ui.draw(f))?;
+        tokio::select! {
+            ev = input.next() => match ev {
+                Some(Ok(ev)) => match ui.handle(ev) {
+                    Action::Quit => break,
+                    Action::Login(key) => {
+                        let identity = Arc::new(key.identity());
+                        drop(key);
+                        let vault = data_dir.as_deref().map(|d| Vault::new(d, &identity));
+                        let chat = match Chat::open(identity.clone(), vault) {
+                            Ok(chat) => chat,
+                            Err(e) => {
+                                ui.screen = Screen::Login { input: Default::default(), error: Some(e.to_string()) };
+                                continue;
+                            }
+                        };
+                        let (tx, rx) = mpsc::channel(1024);
+                        net::spawn(cfg.clone(), identity, rx, event_tx.clone());
+                        outbox = Some(tx);
+                        ui.screen = Screen::Chat(Box::new(chat));
+                    }
+                    Action::None => {}
+                },
+                Some(Err(_)) | None => break,
+            },
+            Some(ev) = event_rx.recv() => {
+                if let Screen::Chat(chat) = &mut ui.screen {
+                    chat.on_net(ev);
+                }
+            }
+        }
+        if let Screen::Chat(chat) = &mut ui.screen {
+            if let Some(tx) = &outbox {
+                for msg in chat.outbox.drain(..) {
+                    let _ = tx.try_send(msg);
+                }
+            }
+            if chat.quit {
+                break;
+            }
+        }
+    }
+    drop(outbox);
+    Ok(())
+}

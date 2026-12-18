@@ -1,0 +1,305 @@
+//! Relay connection: connect (optionally through SOCKS5), log in, then pass frames both ways.
+
+use crate::account::Identity;
+use dlm_proto::encoding::unb64_array;
+use dlm_proto::sign::auth_message;
+use dlm_proto::{decode_frame, encode_frame, ClientMsg, ServerMsg, MAX_FRAME, PROTOCOL_VERSION};
+use futures_util::{SinkExt, StreamExt};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{Connector, WebSocketStream};
+
+const PING_EVERY: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+pub struct NetConfig {
+    pub relay: String,
+    pub proxy: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum NetEvent {
+    Connecting,
+    Online,
+    Message(ServerMsg),
+    Offline(String),
+    Replaced,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum NetError {
+    #[error("{0}")]
+    Msg(String),
+}
+
+fn err(msg: impl Into<String>) -> NetError {
+    NetError::Msg(msg.into())
+}
+
+pub fn check_config(cfg: &NetConfig) -> anyhow::Result<()> {
+    let (_, _, _) = target(&cfg.relay).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(proxy) = &cfg.proxy {
+        proxy_addr(proxy).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    Ok(())
+}
+
+fn target(relay: &str) -> Result<(String, u16, bool), NetError> {
+    let (tls, rest) = if let Some(r) = relay.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = relay.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        return Err(err("the relay address must start with ws:// or wss://"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(err("the relay address has no host"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || authority.starts_with('[') => (
+            h.trim_matches(['[', ']']).to_string(),
+            p.parse().map_err(|_| err("bad relay port"))?,
+        ),
+        _ => (
+            authority.trim_matches(['[', ']']).to_string(),
+            if tls { 443 } else { 80 },
+        ),
+    };
+    Ok((host, port, tls))
+}
+
+fn proxy_addr(proxy: &str) -> Result<String, NetError> {
+    let addr = proxy
+        .strip_prefix("socks5h://")
+        .or_else(|| proxy.strip_prefix("socks5://"))
+        .ok_or_else(|| err("the proxy must be socks5h://host:port"))?;
+    if addr.is_empty() || !addr.contains(':') {
+        return Err(err("the proxy must be socks5h://host:port"));
+    }
+    Ok(addr.trim_end_matches('/').to_string())
+}
+
+fn tls_connector() -> Connector {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports the default TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Connector::Rustls(Arc::new(config))
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+async fn open(
+    cfg: &NetConfig,
+) -> Result<WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, NetError> {
+    let (host, port, tls) = target(&cfg.relay)?;
+    let stream: Box<dyn Stream> = match &cfg.proxy {
+        Some(proxy) => {
+            // The host name goes to the proxy unresolved, so DNS never leaves it.
+            let s = tokio_socks::tcp::Socks5Stream::connect(
+                proxy_addr(proxy)?.as_str(),
+                (host.as_str(), port),
+            )
+            .await
+            .map_err(|e| err(format!("proxy: {e}")))?;
+            Box::new(s.into_inner())
+        }
+        None => {
+            let s = TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|e| err(format!("connect: {e}")))?;
+            let _ = s.set_nodelay(true);
+            Box::new(s)
+        }
+    };
+    let request = cfg
+        .relay
+        .as_str()
+        .into_client_request()
+        .map_err(|e| err(format!("relay address: {e}")))?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    let connector = if tls {
+        Some(tls_connector())
+    } else {
+        Some(Connector::Plain)
+    };
+    let (ws, _) =
+        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), connector)
+            .await
+            .map_err(|e| err(format!("handshake: {e}")))?;
+    Ok(ws)
+}
+
+async fn session(
+    cfg: &NetConfig,
+    identity: &Identity,
+    outbox: &mut mpsc::Receiver<ClientMsg>,
+    events: &mpsc::Sender<NetEvent>,
+) -> Result<(), NetError> {
+    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, open(cfg))
+        .await
+        .map_err(|_| err("timed out"))??;
+
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, read(&mut ws))
+        .await
+        .map_err(|_| err("timed out"))??;
+    let ServerMsg::Challenge { version, nonce } = first else {
+        return Err(err("relay didn't send a challenge"));
+    };
+    if version != PROTOCOL_VERSION {
+        return Err(err(format!(
+            "relay speaks protocol {version}, this client speaks {PROTOCOL_VERSION}"
+        )));
+    }
+    let nonce = unb64_array::<32>(&nonce).ok_or_else(|| err("bad challenge"))?;
+    let auth = ClientMsg::Auth {
+        account_id: identity.id,
+        identity_key: identity.identity_key(),
+        signature: identity.sign(&auth_message(&nonce)),
+    };
+    write(&mut ws, &auth).await?;
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, read(&mut ws))
+        .await
+        .map_err(|_| err("timed out"))??
+    {
+        ServerMsg::AuthOk => {}
+        ServerMsg::Error { code, .. } => return Err(err(format!("login refused ({code:?})"))),
+        _ => return Err(err("unexpected reply to login")),
+    }
+    let _ = events.send(NetEvent::Online).await;
+
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            incoming = tokio::time::timeout(READ_TIMEOUT, read(&mut ws)) => {
+                let msg = incoming.map_err(|_| err("relay stopped answering"))??;
+                if matches!(msg, ServerMsg::Replaced) {
+                    let _ = events.send(NetEvent::Replaced).await;
+                    return Ok(());
+                }
+                if events.send(NetEvent::Message(msg)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            out = outbox.recv() => match out {
+                Some(msg) => write(&mut ws, &msg).await?,
+                None => {
+                    let _ = ws.close(None).await;
+                    return Ok(());
+                }
+            },
+            _ = ping.tick() => write(&mut ws, &ClientMsg::Ping).await?,
+        }
+    }
+}
+
+async fn read<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Result<ServerMsg, NetError> {
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Binary(data))) => {
+                return decode_frame(&data).map_err(|e| err(format!("bad frame: {e}")))
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(_))) | None => return Err(err("relay closed the connection")),
+            Some(Ok(_)) => return Err(err("unexpected frame")),
+            Some(Err(e)) => return Err(err(e.to_string())),
+        }
+    }
+}
+
+async fn write<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    msg: &ClientMsg,
+) -> Result<(), NetError> {
+    let frame = encode_frame(msg).map_err(|e| err(e.to_string()))?;
+    ws.send(Message::Binary(frame.into()))
+        .await
+        .map_err(|e| err(e.to_string()))
+}
+
+/// Keeps a connection to the relay alive, reconnecting with backoff, until `outbox` is closed.
+pub fn spawn(
+    cfg: NetConfig,
+    identity: Arc<Identity>,
+    mut outbox: mpsc::Receiver<ClientMsg>,
+    events: mpsc::Sender<NetEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let _ = events.send(NetEvent::Connecting).await;
+            let started = tokio::time::Instant::now();
+            match session(&cfg, &identity, &mut outbox, &events).await {
+                Ok(()) => return,
+                Err(e) => {
+                    if events.send(NetEvent::Offline(e.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                backoff = Duration::from_secs(1);
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_addresses() {
+        assert_eq!(
+            target("ws://127.0.0.1:7700").unwrap(),
+            ("127.0.0.1".into(), 7700, false)
+        );
+        assert_eq!(
+            target("wss://relay.example.org").unwrap(),
+            ("relay.example.org".into(), 443, true)
+        );
+        assert_eq!(
+            target("ws://abc.onion/").unwrap(),
+            ("abc.onion".into(), 80, false)
+        );
+        assert_eq!(
+            target("ws://[::1]:9000").unwrap(),
+            ("::1".into(), 9000, false)
+        );
+        assert!(target("http://x").is_err());
+        assert!(target("ws://user@host").is_err());
+    }
+
+    #[test]
+    fn proxy_addresses() {
+        assert_eq!(
+            proxy_addr("socks5h://127.0.0.1:9050").unwrap(),
+            "127.0.0.1:9050"
+        );
+        assert!(proxy_addr("http://127.0.0.1:8080").is_err());
+    }
+}

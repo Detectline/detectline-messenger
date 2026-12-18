@@ -34,7 +34,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 
 ## Get started
 
-You need [Rust](https://rustup.rs) 1.85 or newer.
+You need [Rust](https://rustup.rs) 1.96 or newer.
 
 ```bash
 git clone https://github.com/Detectline/detectline-messenger
