@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/proto", "crates/relay", "crates/client"]
+exclude = ["crates/nym-bridge"]
 
 [workspace.package]
 version = "0.1.0"

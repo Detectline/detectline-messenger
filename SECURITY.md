@@ -22,7 +22,7 @@ Please don't open a public issue. Email **contact@detectline.ai** with what you 
 ### What it doesn't protect
 
 - **Connection metadata on the relay:** which account is online, when, and how much it sends. With the built-in Tor it never learns your IP address.
-- **Timing correlation:** an operator watching a message come in and go out at the same moment can link sender and recipient.
+- **Timing correlation:** an operator watching a message come in and go out at the same moment can link sender and recipient. The Nym mixnet mode (`--nym`) adds mixing, delays and cover traffic against this.
 - **A compromised device:** malware can read your screen, keyboard and memory.
 - **A leaked account key:** anyone with it can log in as you.
 - **Denial of service:** a hostile relay can drop or delay messages. It can't read or forge them.

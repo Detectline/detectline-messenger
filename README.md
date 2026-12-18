@@ -33,6 +33,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
 - **Tor built in.** The client carries its own Tor (Arti), so your IP address stays hidden without installing anything else. Relays can run as onion services.
+- **Mixnet mode.** For the strongest protection against traffic analysis, route through the Nym mixnet with `dlm-nym`.
 
 ## Get started
 
@@ -78,6 +79,20 @@ dlm --relay ws://<address>.onion
 The onion keys stay in `--onion-dir`, so the address doesn't change between restarts. Connections to an onion address are end-to-end encrypted by Tor, so `ws://` is fine there.
 
 Prefer your own Tor or another proxy? Use `--proxy socks5h://127.0.0.1:9050`; `socks5h` resolves host names through the proxy, so DNS never leaves it. `--no-tor` connects directly and shows your IP address to the relay.
+
+### Nym mixnet
+
+Tor hides your IP address, but someone watching traffic going in and out at the same moment can still try to match them up. The [Nym](https://nym.com) mixnet makes that much harder: packets are mixed, delayed and padded with constant cover traffic.
+
+`dlm-nym` is a small local SOCKS5 bridge into the mixnet. It's built on its own, because the Nym SDK and the client's embedded Tor link different SQLite versions:
+
+```bash
+cargo build --release --manifest-path crates/nym-bridge/Cargo.toml
+./crates/nym-bridge/target/release/dlm-nym          # prints: dlm-nym ready: socks5h://127.0.0.1:1090
+dlm --relay wss://relay.example.org --nym
+```
+
+Host names are resolved through the mixnet too. Traffic leaves the mixnet at a Nym exit gateway, so the relay needs a public address (onion addresses don't work here). Messages take a few seconds longer; live calls work better over Tor.
 
 ### Leave no trace
 
@@ -160,11 +175,12 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 
 ## Project layout
 
-| Path            | What it is                                                                     |
-| --------------- | ------------------------------------------------------------------------------ |
-| `crates/proto`  | Wire protocol shared by the client and the relay: frames, padding, account IDs |
-| `crates/relay`  | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
-| `crates/client` | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
+| Path                | What it is                                                                     |
+| ------------------- | ------------------------------------------------------------------------------ |
+| `crates/proto`      | Wire protocol shared by the client and the relay: frames, padding, account IDs |
+| `crates/relay`      | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
+| `crates/client`     | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
+| `crates/nym-bridge` | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
 
 Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
 
@@ -173,7 +189,7 @@ Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tung
 No tool protects everything. Know the limits before you rely on it:
 
 - **The relay sees connections.** It knows which account is connected, when, and how much traffic flows. With the built-in Tor (the default) it doesn't learn your IP address.
-- **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them.
+- **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them. `--nym` makes this much harder.
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
 - **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
