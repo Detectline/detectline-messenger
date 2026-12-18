@@ -472,10 +472,10 @@ impl Ui {
             );
             return;
         };
-        let mark = if contact.verified {
-            " ✓ verified"
-        } else {
-            " · not verified"
+        let mark = match &contact.members {
+            Some(m) => format!(" · group of {}", m.len()),
+            None if contact.verified => " ✓ verified".into(),
+            None => " · not verified".into(),
         };
         let timer = contact
             .timer
@@ -501,7 +501,12 @@ impl Ui {
                 LineKind::Received => Line::from(vec![
                     time,
                     Span::styled(
-                        format!("{}: ", contact.name),
+                        format!(
+                            "{}: ",
+                            l.from
+                                .map(|f| chat.display_name(&f))
+                                .unwrap_or_else(|| contact.name.clone())
+                        ),
                         Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -822,7 +827,13 @@ fn draw_contacts(f: &mut Frame, chat: &Chat, area: Rect) {
         .iter()
         .map(|c| {
             let unread = chat.unread.get(&c.id).copied().unwrap_or(0);
-            let mut spans = vec![Span::raw(c.name.clone())];
+            let mut spans = match c.members {
+                Some(_) => vec![
+                    Span::styled("# ", Style::new().fg(ACCENT_2)),
+                    Span::raw(c.name.clone()),
+                ],
+                None => vec![Span::raw(c.name.clone())],
+            };
             if c.verified {
                 spans.push(Span::styled(" ✓", Style::new().fg(OK)));
             }

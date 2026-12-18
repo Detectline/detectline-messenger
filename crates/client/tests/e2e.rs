@@ -415,3 +415,73 @@ async fn files_go_through_the_relay_encrypted() {
     let saved = std::fs::read(downloads.path().join("plans.bin")).unwrap();
     assert_eq!(saved, data);
 }
+
+#[tokio::test]
+async fn group_chat() {
+    let url = relay().await;
+    let new = || Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice, bob, carol) = (new(), new(), new());
+    let (alice_id, bob_id, carol_id) = (alice.identity.id, bob.identity.id, carol.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    let mut carol = Peer::start(&url, carol);
+    pump_until(&mut [&mut alice, &mut bob, &mut carol], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+
+    alice.chat.submit("/group Friends");
+    let group = alice.chat.current().unwrap().id;
+    alice.chat.submit(&format!("/invite {bob_id}"));
+    alice.chat.submit(&format!("/invite {carol_id}"));
+    pump_until(&mut [&mut alice, &mut bob, &mut carol], |p| {
+        p[1..]
+            .iter()
+            .all(|x| x.chat.members_of(&group).is_some_and(|m| m.len() == 3))
+    })
+    .await;
+
+    alice.chat.submit("hello group");
+    let said = |c: &Chat, who: dlm_proto::AccountId, text: &str| {
+        c.lines.get(&group).is_some_and(|l| {
+            l.iter()
+                .any(|l| l.kind == LineKind::Received && l.from == Some(who) && l.text == text)
+        })
+    };
+    pump_until(&mut [&mut alice, &mut bob, &mut carol], |p| {
+        said(&p[1].chat, alice_id, "hello group") && said(&p[2].chat, alice_id, "hello group")
+    })
+    .await;
+    assert!(alice.chat.lines[&group]
+        .iter()
+        .any(|l| l.text == "hello group" && l.kind == LineKind::Sent));
+
+    let index = bob
+        .chat
+        .contacts
+        .iter()
+        .position(|c| c.id == group)
+        .unwrap();
+    bob.chat.select(index);
+    bob.chat.submit("hi from bob");
+    pump_until(&mut [&mut alice, &mut bob, &mut carol], |p| {
+        said(&p[0].chat, bob_id, "hi from bob") && said(&p[2].chat, bob_id, "hi from bob")
+    })
+    .await;
+
+    let index = carol
+        .chat
+        .contacts
+        .iter()
+        .position(|c| c.id == group)
+        .unwrap();
+    carol.chat.select(index);
+    carol.chat.submit("/leave");
+    assert!(carol.chat.members_of(&group).is_none());
+    pump_until(&mut [&mut alice, &mut bob, &mut carol], |p| {
+        p[..2]
+            .iter()
+            .all(|x| x.chat.members_of(&group).is_some_and(|m| m.len() == 2))
+    })
+    .await;
+}

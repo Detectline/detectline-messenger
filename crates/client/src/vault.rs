@@ -56,6 +56,9 @@ pub struct Contact {
     pub devices: Vec<String>,
     #[serde(default)]
     pub timer: Option<u32>,
+    /// Set for a group: everyone in it, you included.
+    #[serde(default)]
+    pub members: Option<Vec<AccountId>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +437,7 @@ mod tests {
                 identity_key: None,
                 devices: vec![],
                 timer: None,
+                members: None,
             }],
             settings: Settings::default(),
         }

@@ -35,6 +35,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Panic key.** `Ctrl+X` wipes the screen, drops every message and key from memory, disconnects and locks the app in one keystroke.
 - **Several devices.** Log in with the same account key on up to five machines. Messages reach all of them, and what you send from one shows up on the others.
+- **Group chats.** `/group` starts one and `/invite` adds people. Every message is encrypted separately for each member, so the relay never even learns that a group exists.
 - **Files.** `/send` any file up to 25 MB. It's encrypted on your machine, waits in the relay's memory for up to 72 hours, and only the recipient gets the key.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
@@ -123,6 +124,9 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `Enter`                    | Send the message                                                                         |
 | `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                      |
 | `/play`                    | Play the last voice message in the conversation                                          |
+| `/group <name>`            | Start a group chat                                                                       |
+| `/invite <account ID>`     | Add someone to the open group                                                            |
+| `/members` / `/leave`      | List the group's members / leave the group                                               |
 | `/send <path>`             | Send a file (up to 25 MB)                                                                |
 | `/save`                    | Download the last file in the conversation to `Downloads/Detectline`                     |
 | `/call` / `/answer`        | Call the open contact / answer an incoming call                                          |
@@ -190,6 +194,13 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 - A copy of everything you send goes, end-to-end encrypted, to your own other devices, so each one shows the whole conversation. A new device introduces itself to your others when it first logs in.
 - Calls ring on every device. The first one to answer takes the call and the others stop ringing.
 - `/devices` lists your other devices and `/unlink <number>` removes one from the relay, for example a lost laptop. In `--ephemeral` mode the device removes itself when you `/quit`, and `/burn` does the same.
+
+### Group chats
+
+- A group is a random 80-bit ID, a name and a member list, kept in each member's vault. There's no group object on the relay.
+- Every group message is sent like a direct message, as its own sealed, end-to-end encrypted Olm message to each device of each member (the approach Signal's first groups used). The relay sees ordinary messages to individual devices and can't tell they belong to a group.
+- Joining and leaving are announced to every member with an encrypted group update. Anyone in a group can add people. Nobody can remove anyone but themselves, and an update from someone who isn't a member is ignored.
+- Voice messages, files and disappearing timers work in groups. Calls, read receipts and typing indicators stay one to one. Groups hold up to 50 people.
 
 ### Files
 
@@ -276,6 +287,7 @@ No tool protects everything. Know the limits before you rely on it:
 - **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
 - **A decoy isn't magic.** Someone who copies your vault file before and after you use it can see which slot changed. Your contacts' clients also know who you really talk to, and the relay can see that messages arrive for you that the open vault never picks up.
 - **File sizes show.** The relay sees how many chunks a file has, so it knows its approximate size, and anyone with the file ID can download the encrypted chunks.
+- **Groups trust their members.** Any member can add anyone, and every member sees the member list. Removing someone who won't leave means starting a new group.
 - **Not independently audited.** vodozemac has been audited; this application has not.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.
