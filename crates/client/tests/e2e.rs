@@ -21,6 +21,7 @@ impl Peer {
         let cfg = NetConfig {
             relay: relay.into(),
             proxy: None,
+            tor: dlm::tor::TorMode::Off,
         };
         net::spawn(cfg, chat.identity.clone(), out_rx, ev_tx);
         Self {

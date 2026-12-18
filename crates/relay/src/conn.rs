@@ -12,7 +12,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -50,7 +50,10 @@ impl RateLimit {
     }
 }
 
-pub async fn handle(stream: TcpStream, relay: Arc<Relay>, conn: u64) {
+pub async fn handle<S>(stream: S, relay: Arc<Relay>, conn: u64)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));

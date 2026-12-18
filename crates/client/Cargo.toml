@@ -12,6 +12,9 @@ name = "dlm"
 path = "src/main.rs"
 
 [dependencies]
+arti-client.workspace = true
+tor-rtcompat.workspace = true
+tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }
@@ -38,7 +41,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 dlm-relay = { path = "../relay" }
-tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

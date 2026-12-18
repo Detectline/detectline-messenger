@@ -6,6 +6,7 @@ use crossterm::terminal::{
 };
 use dlm::app::Chat;
 use dlm::net::{self, NetConfig};
+use dlm::tor::TorMode;
 use dlm::tui::{Action, Screen, Ui};
 use dlm::vault::Vault;
 use futures_util::StreamExt;
@@ -27,6 +28,10 @@ struct Args {
     /// SOCKS5 proxy, e.g. socks5h://127.0.0.1:9050 for Tor. Host names are resolved by the proxy.
     #[arg(long, env = "DLM_PROXY")]
     proxy: Option<String>,
+
+    /// Connect directly instead of through the built-in Tor. Your IP address is visible to the relay.
+    #[arg(long)]
+    no_tor: bool,
 
     /// Write nothing to disk: no vault, no contacts, no sessions kept after you quit.
     #[arg(long)]
@@ -54,14 +59,6 @@ fn restore() {
 async fn main() -> anyhow::Result<()> {
     dlm::harden::disable_core_dumps();
     let args = Args::parse();
-    let cfg = NetConfig {
-        relay: args.relay.clone(),
-        proxy: args.proxy.clone(),
-    };
-    net::check_config(&cfg)?;
-    if cfg.relay.starts_with("ws://") && !is_local_or_onion(&cfg.relay) {
-        eprintln!("Warning: ws:// is unencrypted on the wire. Messages stay end-to-end encrypted, but use wss:// or Tor to hide metadata.");
-    }
     let data_dir = match (&args.data_dir, args.ephemeral) {
         (_, true) => None,
         (Some(d), false) => Some(d.clone()),
@@ -70,6 +67,21 @@ async fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("no data folder; use --data-dir or --ephemeral"))?,
         ),
     };
+    let direct = args.no_tor || args.proxy.is_some() || is_local(&args.relay);
+    let tor = match (&data_dir, direct) {
+        (_, true) => TorMode::Off,
+        (Some(d), false) => TorMode::Persistent(d.join("tor")),
+        (None, false) => TorMode::Ephemeral,
+    };
+    let cfg = NetConfig {
+        relay: args.relay.clone(),
+        proxy: args.proxy.clone(),
+        tor,
+    };
+    net::check_config(&cfg)?;
+    if cfg.tor == TorMode::Off && cfg.proxy.is_none() && !is_local(&cfg.relay) {
+        eprintln!("Warning: connecting without Tor. The relay can see your IP address.");
+    }
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -84,13 +96,19 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-fn is_local_or_onion(relay: &str) -> bool {
-    let host = relay
-        .trim_start_matches("ws://")
-        .split(['/', ':'])
-        .next()
-        .unwrap_or_default();
-    host == "localhost" || host == "127.0.0.1" || host.ends_with(".onion")
+fn is_local(relay: &str) -> bool {
+    let rest = relay
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://");
+    let host = if rest.starts_with('[') {
+        rest.split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+    } else {
+        rest.split(['/', ':']).next().unwrap_or_default()
+    };
+    host == "localhost" || host == "::1" || host.starts_with("127.") || host.ends_with(".localhost")
 }
 
 async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> anyhow::Result<()> {

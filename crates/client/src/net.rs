@@ -1,6 +1,7 @@
 //! Relay connection: connect (optionally through SOCKS5), log in, then pass frames both ways.
 
 use crate::account::Identity;
+use crate::tor::{Tor, TorMode};
 use dlm_proto::encoding::unb64_array;
 use dlm_proto::sign::auth_message;
 use dlm_proto::{decode_frame, encode_frame, ClientMsg, ServerMsg, MAX_FRAME, PROTOCOL_VERSION};
@@ -24,10 +25,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub struct NetConfig {
     pub relay: String,
     pub proxy: Option<String>,
+    pub tor: TorMode,
 }
 
 #[derive(Debug)]
 pub enum NetEvent {
+    StartingTor,
     Connecting,
     Online,
     Message(ServerMsg),
@@ -49,6 +52,9 @@ pub fn check_config(cfg: &NetConfig) -> anyhow::Result<()> {
     let (_, _, _) = target(&cfg.relay).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(proxy) = &cfg.proxy {
         proxy_addr(proxy).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if cfg.tor != TorMode::Off {
+            anyhow::bail!("use either --proxy or the built-in Tor, not both");
+        }
     }
     Ok(())
 }
@@ -108,10 +114,19 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 async fn open(
     cfg: &NetConfig,
+    tor: Option<&Tor>,
 ) -> Result<WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, NetError> {
     let (host, port, tls) = target(&cfg.relay)?;
-    let stream: Box<dyn Stream> = match &cfg.proxy {
-        Some(proxy) => {
+    let stream: Box<dyn Stream> = match (&cfg.proxy, tor) {
+        (_, Some(tor)) => {
+            let s = tor
+                .client
+                .connect((host.as_str(), port))
+                .await
+                .map_err(|e| err(format!("tor: {e}")))?;
+            Box::new(s)
+        }
+        (Some(proxy), None) => {
             // The host name goes to the proxy unresolved, so DNS never leaves it.
             let s = tokio_socks::tcp::Socks5Stream::connect(
                 proxy_addr(proxy)?.as_str(),
@@ -121,7 +136,7 @@ async fn open(
             .map_err(|e| err(format!("proxy: {e}")))?;
             Box::new(s.into_inner())
         }
-        None => {
+        (None, None) => {
             let s = TcpStream::connect((host.as_str(), port))
                 .await
                 .map_err(|e| err(format!("connect: {e}")))?;
@@ -151,11 +166,12 @@ async fn open(
 
 async fn session(
     cfg: &NetConfig,
+    tor: Option<&Tor>,
     identity: &Identity,
     outbox: &mut mpsc::Receiver<ClientMsg>,
     events: &mpsc::Sender<NetEvent>,
 ) -> Result<(), NetError> {
-    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, open(cfg))
+    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, open(cfg, tor))
         .await
         .map_err(|_| err("timed out"))??;
 
@@ -247,10 +263,29 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
+        let mut tor = None;
         loop {
+            if cfg.tor != TorMode::Off && tor.is_none() {
+                let _ = events.send(NetEvent::StartingTor).await;
+                match crate::tor::bootstrap(&cfg.tor).await {
+                    Ok(t) => tor = t,
+                    Err(e) => {
+                        if events
+                            .send(NetEvent::Offline(format!("tor: {e}")))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                }
+            }
             let _ = events.send(NetEvent::Connecting).await;
             let started = tokio::time::Instant::now();
-            match session(&cfg, &identity, &mut outbox, &events).await {
+            match session(&cfg, tor.as_ref(), &identity, &mut outbox, &events).await {
                 Ok(()) => return,
                 Err(e) => {
                     if events.send(NetEvent::Offline(e.to_string())).await.is_err() {

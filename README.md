@@ -30,7 +30,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
-- **Made for Tor.** Route everything through a SOCKS5 proxy, onion addresses included.
+- **Tor built in.** The client carries its own Tor (Arti), so your IP address stays hidden without installing anything else. Relays can run as onion services.
 
 ## Get started
 
@@ -61,13 +61,21 @@ Start the client and create an account:
 
 Put the relay behind TLS (a reverse proxy such as Caddy or nginx) and connect with `wss://` in production. The client uses rustls and prefers the post-quantum hybrid key exchange (X25519MLKEM768) when the server supports it.
 
-### Over Tor
+### Tor
+
+The client connects through its built-in Tor by default, so the relay never sees your IP address. The first start takes a little longer while it joins the Tor network. Relays on `localhost` are reached directly.
+
+Run the relay as an onion service, so neither side learns where the other is:
 
 ```bash
-dlm --relay ws://exampleonionaddress.onion:7700 --proxy socks5h://127.0.0.1:9050
+dlm-relay --onion-dir ./relay-onion --onion-only
+# prints: dlm-relay onion address: ws://<address>.onion
+dlm --relay ws://<address>.onion
 ```
 
-`socks5h` resolves host names through the proxy, so DNS never leaves Tor.
+The onion keys stay in `--onion-dir`, so the address doesn't change between restarts. Connections to an onion address are end-to-end encrypted by Tor, so `ws://` is fine there.
+
+Prefer your own Tor or another proxy? Use `--proxy socks5h://127.0.0.1:9050`; `socks5h` resolves host names through the proxy, so DNS never leaves it. `--no-tor` connects directly and shows your IP address to the relay.
 
 ### Leave no trace
 
@@ -79,19 +87,19 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ## Using the client
 
-| Key or command               | What it does                                                          |
-| ---------------------------- | --------------------------------------------------------------------- |
-| `Tab` / `Shift+Tab`          | Next / previous conversation                                          |
-| `Enter`                      | Send the message                                                      |
-| `/add <account ID> [name]`   | Add a contact                                                         |
-| `/rename <name>`             | Rename the open contact                                               |
-| `/remove`                    | Remove the open contact and forget its session                        |
-| `/verify`                    | Show the safety number to compare with your contact                   |
-| `/verified`                  | Mark the open contact as verified after comparing the safety number   |
-| `/id`                        | Show your account ID                                                  |
-| `/clear`                     | Clear the open conversation from the screen                           |
-| `/burn`                      | Delete your vault from this machine and quit                          |
-| `/quit` or `Ctrl+C`          | Quit                                                                  |
+| Key or command             | What it does                                                        |
+| -------------------------- | ------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`        | Next / previous conversation                                        |
+| `Enter`                    | Send the message                                                    |
+| `/add <account ID> [name]` | Add a contact                                                       |
+| `/rename <name>`           | Rename the open contact                                             |
+| `/remove`                  | Remove the open contact and forget its session                      |
+| `/verify`                  | Show the safety number to compare with your contact                 |
+| `/verified`                | Mark the open contact as verified after comparing the safety number |
+| `/id`                      | Show your account ID                                                |
+| `/clear`                   | Clear the open conversation from the screen                         |
+| `/burn`                    | Delete your vault from this machine and quit                        |
+| `/quit` or `Ctrl+C`        | Quit                                                                |
 
 **Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact logs in on a new device, the client tells you.
 
@@ -138,11 +146,11 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 
 ## Project layout
 
-| Path            | What it is                                                         |
-| --------------- | ------------------------------------------------------------------ |
+| Path            | What it is                                                                     |
+| --------------- | ------------------------------------------------------------------------------ |
 | `crates/proto`  | Wire protocol shared by the client and the relay: frames, padding, account IDs |
-| `crates/relay`  | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)         |
-| `crates/client` | `dlm`, the terminal client (ratatui, crossterm, vodozemac)         |
+| `crates/relay`  | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
+| `crates/client` | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
 
 Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
 
@@ -150,7 +158,7 @@ Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tung
 
 No tool protects everything. Know the limits before you rely on it:
 
-- **The relay sees connections.** It knows which account is connected, when, and how much traffic flows. Use Tor if your IP address matters.
+- **The relay sees connections.** It knows which account is connected, when, and how much traffic flows. With the built-in Tor (the default) it doesn't learn your IP address.
 - **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them.
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.

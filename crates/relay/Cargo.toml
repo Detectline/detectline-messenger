@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arti-client = { workspace = true, features = ["onion-service-service"] }
+tor-hsservice = "0.49"
+tor-cell = "0.49"
+tor-proto = { version = "0.49", default-features = false }
+safelog = "0.10"
+tor-rtcompat.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dlm-proto.workspace = true
