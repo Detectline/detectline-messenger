@@ -481,6 +481,7 @@ fn draw_login(f: &mut Frame, input: &str, error: Option<&str>) {
 fn top_bar(chat: &Chat) -> Line<'_> {
     let (status, color) = match &chat.status {
         Status::Online => ("● online".to_string(), OK),
+        Status::StartingTor => ("◌ starting Tor".to_string(), MUTED),
         Status::Connecting => ("◌ connecting".to_string(), MUTED),
         Status::Offline(reason) => (format!("○ offline: {reason}"), DANGER),
         Status::Replaced => ("○ logged in elsewhere".to_string(), DANGER),

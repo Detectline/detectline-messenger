@@ -32,6 +32,7 @@ pub struct Line {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
+    StartingTor,
     Connecting,
     Online,
     Offline(String),
@@ -160,6 +161,7 @@ impl Chat {
 
     pub fn on_net(&mut self, event: NetEvent) {
         match event {
+            NetEvent::StartingTor => self.status = Status::StartingTor,
             NetEvent::Connecting => {
                 if self.status != Status::Online {
                     self.status = Status::Connecting;
