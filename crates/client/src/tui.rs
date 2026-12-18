@@ -368,7 +368,11 @@ impl Ui {
         } else {
             " · not verified"
         };
-        let title = format!(" {}{} ", contact.name, mark);
+        let timer = contact
+            .timer
+            .map(|s| format!(" · ⏱ {}", crate::app::timer_label(s)))
+            .unwrap_or_default();
+        let title = format!(" {}{}{} ", contact.name, mark, timer);
         let mut lines = Vec::new();
         for l in chat.lines.get(&contact.id).into_iter().flatten() {
             let time = Span::styled(format!("{} ", l.time), Style::new().fg(MUTED));

@@ -39,6 +39,7 @@ pub struct Line {
     pub text: String,
     pub time: String,
     pub voice: Option<Voice>,
+    pub expires_at: Option<Instant>,
     reference: Option<u64>,
 }
 
@@ -180,6 +181,7 @@ impl Chat {
             text: text.into(),
             time: now(),
             voice: None,
+            expires_at: None,
             reference: None,
         });
     }
@@ -224,6 +226,7 @@ impl Chat {
             verified: false,
             identity_key: None,
             curve_key: None,
+            timer: None,
         });
         self.save();
         self.contacts.len() - 1
@@ -325,7 +328,8 @@ impl Chat {
                     self.system(incoming.from, format!("{name} logged in on a new device. Its keys are signed by their account."));
                 }
                 let from = incoming.from;
-                let (text, voice) = match incoming.content {
+                let mut voice = None;
+                let (text, expires) = match incoming.content {
                     Content::CallOffer { call, key, sent_at } => {
                         self.on_call_offer(from, &call, &key, sent_at);
                         self.save();
@@ -341,16 +345,27 @@ impl Chat {
                         self.save();
                         return;
                     }
-                    Content::Text { body } => (body, None),
-                    Content::Voice { clip, millis } => match unb64(&clip) {
-                        Some(clip) if millis <= MAX_CLIP_MS + 1000 => (
-                            voice_label(millis),
-                            Some(Voice {
+                    Content::Timer { secs } => {
+                        let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
+                        self.contacts[index].timer = secs;
+                        self.system(from, format!("{name} {}", timer_sentence(secs)));
+                        self.save();
+                        return;
+                    }
+                    Content::Text { body, expires } => (body, expires),
+                    Content::Voice {
+                        clip,
+                        millis,
+                        expires,
+                    } => match unb64(&clip) {
+                        Some(clip) if millis <= MAX_CLIP_MS + 1000 => {
+                            voice = Some(Voice {
                                 clip: Arc::new(clip),
                                 millis,
-                            }),
-                        ),
-                        _ => ("an unreadable voice message".into(), None),
+                            });
+                            (voice_label(millis), expires)
+                        }
+                        _ => ("an unreadable voice message".into(), expires),
                     },
                 };
                 self.lines.entry(incoming.from).or_default().push(Line {
@@ -358,6 +373,7 @@ impl Chat {
                     text,
                     time: now(),
                     voice,
+                    expires_at: expiry(expires),
                     reference: None,
                 });
                 if self.current().map(|c| c.id) != Some(incoming.from) {
@@ -423,7 +439,15 @@ impl Chat {
     }
 
     fn send_text(&mut self, to: AccountId, text: String) {
-        self.send_content(to, Content::text(text.clone()), text, None);
+        let content = Content::Text {
+            body: text.clone(),
+            expires: self.timer_of(&to),
+        };
+        self.send_content(to, content, text, None);
+    }
+
+    fn timer_of(&self, id: &AccountId) -> Option<u32> {
+        self.contact_index(id).and_then(|i| self.contacts[i].timer)
     }
 
     pub fn submit_voice(&mut self, clip: Vec<u8>, millis: u32) {
@@ -434,6 +458,7 @@ impl Chat {
         let content = Content::Voice {
             clip: b64(&clip),
             millis,
+            expires: self.timer_of(&to),
         };
         let voice = Voice {
             clip: Arc::new(clip),
@@ -451,11 +476,13 @@ impl Chat {
     ) {
         let reference = self.next_ref;
         self.next_ref += 1;
+        let expires_at = expiry(self.timer_of(&to));
         self.lines.entry(to).or_default().push(Line {
             kind: LineKind::Pending,
             text,
             time: now(),
             voice,
+            expires_at,
             reference: Some(reference),
         });
         if self.crypto.has_session(&to) {
@@ -525,6 +552,7 @@ impl Chat {
             "answer" => self.cmd_answer(),
             "hangup" => self.hang_up("Call ended."),
             "voicemask" | "mask" => self.cmd_voice_mask(rest),
+            "timer" => self.cmd_timer(rest),
             "mute" => {
                 self.muted = !self.muted;
                 self.notice = Some(
@@ -779,8 +807,28 @@ impl Chat {
         }
     }
 
-    /// Gives up on calls nobody answered.
+    fn cmd_timer(&mut self, rest: &str) {
+        let Some(peer) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        let Some(secs) = parse_timer(rest) else {
+            self.notice =
+                Some("Usage: /timer off|30s|5m|1h|1d|1w (between 5 seconds and 4 weeks)".into());
+            return;
+        };
+        self.contacts[self.selected].timer = secs;
+        self.save();
+        self.send_signal(peer, Content::Timer { secs });
+        self.system(peer, format!("You {}", timer_sentence(secs)));
+    }
+
+    /// Removes expired messages and gives up on calls nobody answered.
     pub fn tick(&mut self) {
+        let now = Instant::now();
+        for lines in self.lines.values_mut() {
+            lines.retain(|l| l.expires_at.is_none_or(|t| t > now));
+        }
         let ringing = match &self.call {
             CallState::Outgoing(i) | CallState::Incoming(i) => i.since.elapsed() >= RING_TIMEOUT,
             _ => false,
@@ -843,7 +891,51 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+
+pub const MIN_TIMER: u32 = 5;
+pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
+
+pub fn parse_timer(text: &str) -> Option<Option<u32>> {
+    let text = text.trim().to_ascii_lowercase();
+    if text == "off" {
+        return Some(None);
+    }
+    let split = text.find(|c: char| !c.is_ascii_digit())?;
+    let (num, unit) = text.split_at(split);
+    let unit_secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return None,
+    };
+    let secs = num.parse::<u32>().ok()?.checked_mul(unit_secs)?;
+    (MIN_TIMER..=MAX_TIMER)
+        .contains(&secs)
+        .then_some(Some(secs))
+}
+
+pub fn timer_label(secs: u32) -> String {
+    for (unit, size) in [("w", 604_800), ("d", 86_400), ("h", 3600), ("m", 60)] {
+        if secs >= size && secs.is_multiple_of(size) {
+            return format!("{}{unit}", secs / size);
+        }
+    }
+    format!("{secs}s")
+}
+
+fn timer_sentence(secs: Option<u32>) -> String {
+    match secs {
+        Some(s) => format!("set messages to disappear after {}.", timer_label(s)),
+        None => "turned off disappearing messages.".into(),
+    }
+}
+
+fn expiry(secs: Option<u32>) -> Option<Instant> {
+    secs.map(|s| Instant::now() + Duration::from_secs(s.into()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -914,5 +1006,46 @@ mod tests {
         assert!(c.notice.as_deref().unwrap().contains("off|deep|high|robot"));
         c.submit("/voicemask off");
         assert_eq!(c.voice_mask, VoiceMask::Off);
+    }
+
+    #[test]
+    fn timer_values() {
+        assert_eq!(parse_timer("off"), Some(None));
+        assert_eq!(parse_timer("30s"), Some(Some(30)));
+        assert_eq!(parse_timer("1H"), Some(Some(3600)));
+        assert_eq!(parse_timer("2w"), Some(Some(1_209_600)));
+        assert_eq!(parse_timer("1s"), None);
+        assert_eq!(parse_timer("5y"), None);
+        assert_eq!(parse_timer("9w"), None);
+        assert_eq!(parse_timer("m"), None);
+        assert_eq!(timer_label(3600), "1h");
+        assert_eq!(timer_label(90), "90s");
+    }
+
+    #[test]
+    fn timed_messages_disappear() {
+        let mut c = chat();
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} bob"));
+        c.submit("/timer 5m");
+        assert_eq!(c.contacts[0].timer, Some(300));
+        c.submit("secret");
+        let line = c.lines[&other].last().unwrap();
+        assert!(line.expires_at.is_some());
+        let pending: Vec<_> = c.pending[&other].iter().map(|(_, m)| m.clone()).collect();
+        assert!(pending.contains(&Content::Timer { secs: Some(300) }));
+        assert!(pending.contains(&Content::Text {
+            body: "secret".into(),
+            expires: Some(300)
+        }));
+        for l in c.lines.get_mut(&other).unwrap() {
+            if l.expires_at.is_some() {
+                l.expires_at = Some(Instant::now() - Duration::from_secs(1));
+            }
+        }
+        c.tick();
+        assert!(c.lines[&other].iter().all(|l| l.text != "secret"));
+        c.submit("/timer off");
+        assert_eq!(c.contacts[0].timer, None);
     }
 }
