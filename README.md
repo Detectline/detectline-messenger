@@ -1,0 +1,167 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Detectline Messenger" width="420">
+</p>
+
+<h3 align="center">Say it. Nobody else hears it.</h3>
+
+<p align="center">
+  An end-to-end encrypted chat for the terminal.<br>
+  No email, no phone number, no history on any server. Your account is a key, and only you hold it.
+</p>
+
+<p align="center">
+  <a href="#get-started">Get started</a>
+  &nbsp;&nbsp;
+  <a href="#how-it-works">How it works</a>
+  &nbsp;&nbsp;
+  <a href="SECURITY.md">Security</a>
+  &nbsp;&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+<br>
+
+## Why
+
+Most messengers know who you are before you send a word: a phone number, an email, a contact list. Detectline Messenger starts from the other end. It asks for nothing, keeps nothing it doesn't have to, and is built so that the server couldn't read your messages even if it wanted to.
+
+- **No sign-up data.** Like a Mullvad account, you get a random account key. That key is your login. There is no username, email, phone number or recovery address.
+- **End-to-end encrypted.** Messages are encrypted on your machine with the Double Ratchet (Olm, via the audited [vodozemac](https://github.com/matrix-org/vodozemac) library). The relay only ever sees ciphertext.
+- **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
+- **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
+- **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
+- **Made for Tor.** Route everything through a SOCKS5 proxy, onion addresses included.
+
+## Get started
+
+You need [Rust](https://rustup.rs) 1.85 or newer.
+
+```bash
+git clone https://github.com/Detectline/detectline-messenger
+cd detectline-messenger
+cargo build --release
+```
+
+Run a relay (or use one someone you trust runs):
+
+```bash
+./target/release/dlm-relay --listen 127.0.0.1:7700
+```
+
+Start the client and create an account:
+
+```bash
+./target/release/dlm --relay ws://127.0.0.1:7700
+```
+
+1. Choose **Create account**. Write the account key down and keep it somewhere safe. It is shown once, and nobody can recover it for you.
+2. Share your **account ID** (the short code at the top, like `K7QD-M2XA-9FZB-W4RT`) with the people you want to talk to.
+3. Add a contact with `/add <account ID> <name>` and start typing.
+4. Next time, choose **Log in** and paste your account key.
+
+Put the relay behind TLS (a reverse proxy such as Caddy or nginx) and connect with `wss://` in production.
+
+### Over Tor
+
+```bash
+dlm --relay ws://exampleonionaddress.onion:7700 --proxy socks5h://127.0.0.1:9050
+```
+
+`socks5h` resolves host names through the proxy, so DNS never leaves Tor.
+
+### Leave no trace
+
+```bash
+dlm --relay wss://relay.example.org --ephemeral
+```
+
+With `--ephemeral` nothing is written to disk. Sessions and contacts are gone when you quit, and messages that arrive while you're offline can only be read by the session that was running when they were sent.
+
+## Using the client
+
+| Key or command               | What it does                                                          |
+| ---------------------------- | --------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`          | Next / previous conversation                                          |
+| `Enter`                      | Send the message                                                      |
+| `/add <account ID> [name]`   | Add a contact                                                         |
+| `/rename <name>`             | Rename the open contact                                               |
+| `/remove`                    | Remove the open contact and forget its session                        |
+| `/verify`                    | Show the safety number to compare with your contact                   |
+| `/verified`                  | Mark the open contact as verified after comparing the safety number   |
+| `/id`                        | Show your account ID                                                  |
+| `/clear`                     | Clear the open conversation from the screen                           |
+| `/burn`                      | Delete your vault from this machine and quit                          |
+| `/quit` or `Ctrl+C`          | Quit                                                                  |
+
+**Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. If the number ever changes, the client warns you before you send anything.
+
+## How it works
+
+```
+┌──────────────┐        wss:// (or Tor)        ┌──────────────┐        wss:// (or Tor)        ┌──────────────┐
+│   dlm (you)  │ ── padded, encrypted frames ─▶│  dlm-relay   │◀── padded, encrypted frames ── │ dlm (friend) │
+│ keys + vault │                                │  RAM only    │                                │ keys + vault │
+└──────────────┘                                └──────────────┘                                └──────────────┘
+```
+
+### Accounts
+
+- The **account key** is 32 random bytes from the operating system's secure random generator, shown as 52 base32 characters in groups of four.
+- Your long-term **Ed25519 identity key** is derived from the account key with HKDF-SHA256. The same account key always gives the same identity, so you can log in from any machine.
+- Your **account ID** is the first 80 bits of the SHA-256 hash of your identity public key, as 16 base32 characters. It is safe to share; it reveals nothing about the key.
+
+### Logging in
+
+The relay sends a random 32-byte challenge. The client signs it, together with a domain separation label and the relay's address, with the identity key. The relay checks the signature against the public key, and that the public key hashes to the claimed account ID. No password or key ever crosses the network.
+
+### Sessions and messages
+
+- Each client runs an Olm account (Curve25519 identity key, Ed25519 signing key, one-time keys). The client signs these keys with its long-term identity key and publishes the bundle to the relay, so a contact can check that the bundle really belongs to your account ID.
+- To message someone for the first time, the client fetches their bundle, verifies the signature, claims one of their one-time keys and opens an Olm session (X3DH followed by the Double Ratchet).
+- The first message carries the sender's account ID, identity public key and a signature binding them to the session key, all inside the ciphertext. The relay doesn't see who a message is from in the envelope.
+- Every frame on the wire, in both directions, is padded to a multiple of 1 KiB, so message length doesn't show what you said.
+
+### The relay
+
+- Holds key bundles and mailboxes in memory only. Restarting it erases everything.
+- Delivers a message immediately if the recipient is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per account) and deletes it as soon as it's delivered.
+- Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
+- Limits connection, message and key-fetch rates per connection.
+
+### The vault
+
+- Stores your Olm account, sessions and contacts. Never your messages.
+- Encrypted with XChaCha20-Poly1305 using a key derived from your account key with HKDF-SHA256. A fresh random nonce is used on every save, and the file is replaced atomically.
+- The file name is a hash of your account ID, so it doesn't reveal who it belongs to.
+- Secrets in memory are wiped (zeroized) when they are no longer needed.
+
+## Project layout
+
+| Path            | What it is                                                         |
+| --------------- | ------------------------------------------------------------------ |
+| `crates/proto`  | Wire protocol shared by the client and the relay: frames, padding, account IDs |
+| `crates/relay`  | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)         |
+| `crates/client` | `dlm`, the terminal client (ratatui, crossterm, vodozemac)         |
+
+Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
+
+## What it doesn't protect against
+
+No tool protects everything. Know the limits before you rely on it:
+
+- **The relay sees connections.** It knows which account is connected, when, and how much traffic flows. Use Tor if your IP address matters.
+- **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them.
+- **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
+- **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
+- **One device per account.** Logging in on a second machine replaces the first machine's keys.
+- **Not independently audited.** vodozemac has been audited; this application has not.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.
+
+## Contributing
+
+Pull requests go to the `development` branch, never to `main`. Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` before you open one. [CONTRIBUTING.md](CONTRIBUTING.md) has the details.
+
+## License
+
+[MIT](LICENSE)
