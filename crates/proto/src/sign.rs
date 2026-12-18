@@ -6,8 +6,8 @@ use crate::msg::Bundle;
 use ed25519_dalek::{Signature, VerifyingKey};
 
 const AUTH_CONTEXT: &[u8] = b"detectline-messenger/auth/v2";
-const BUNDLE_CONTEXT: &[u8] = b"detectline-messenger/bundle/v1";
-const BINDING_CONTEXT: &[u8] = b"detectline-messenger/session-binding/v1";
+const BUNDLE_CONTEXT: &[u8] = b"detectline-messenger/bundle/v2";
+const BINDING_CONTEXT: &[u8] = b"detectline-messenger/session-binding/v2";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SignError {
@@ -27,18 +27,24 @@ pub fn bundle_message(
     account_id: &AccountId,
     curve_key: &[u8; 32],
     signing_key: &[u8; 32],
+    seal_key: &[u8; 32],
 ) -> Vec<u8> {
     [
         BUNDLE_CONTEXT,
         account_id.as_bytes(),
         curve_key,
         signing_key,
+        seal_key,
     ]
     .concat()
 }
 
-pub fn binding_message(account_id: &AccountId, curve_key: &[u8; 32]) -> Vec<u8> {
-    [BINDING_CONTEXT, account_id.as_bytes(), curve_key].concat()
+pub fn binding_message(
+    account_id: &AccountId,
+    curve_key: &[u8; 32],
+    seal_key: &[u8; 32],
+) -> Vec<u8> {
+    [BINDING_CONTEXT, account_id.as_bytes(), curve_key, seal_key].concat()
 }
 
 pub fn verify_identity(
@@ -61,6 +67,7 @@ pub fn verify_identity(
 pub fn verify_bundle(account_id: &AccountId, bundle: &Bundle) -> Result<(), SignError> {
     let curve = unb64_array::<32>(&bundle.curve_key).ok_or(SignError::Encoding)?;
     let signing = unb64_array::<32>(&bundle.signing_key).ok_or(SignError::Encoding)?;
+    let seal = unb64_array::<32>(&bundle.seal_key).ok_or(SignError::Encoding)?;
     for otk in bundle
         .one_time_keys
         .iter()
@@ -68,7 +75,7 @@ pub fn verify_bundle(account_id: &AccountId, bundle: &Bundle) -> Result<(), Sign
     {
         unb64_array::<32>(&otk.key).ok_or(SignError::Encoding)?;
     }
-    let message = bundle_message(account_id, &curve, &signing);
+    let message = bundle_message(account_id, &curve, &signing, &seal);
     verify_identity(
         account_id,
         &bundle.identity_key,
@@ -90,11 +97,13 @@ mod tests {
         let id = AccountId::from_identity_key(key.verifying_key().as_bytes());
         let curve = [3u8; 32];
         let signing = [4u8; 32];
-        let sig = key.sign(&bundle_message(&id, &curve, &signing));
+        let seal = [6u8; 32];
+        let sig = key.sign(&bundle_message(&id, &curve, &signing, &seal));
         let bundle = Bundle {
             identity_key: b64(key.verifying_key().as_bytes()),
             curve_key: b64(&curve),
             signing_key: b64(&signing),
+            seal_key: b64(&seal),
             signature: b64(&sig.to_bytes()),
             one_time_keys: vec![OneTimeKey {
                 id: "AAAA".into(),
@@ -121,6 +130,14 @@ mod tests {
     }
 
     #[test]
+    fn swapped_seal_key_fails() {
+        let key = SigningKey::generate(&mut OsRng);
+        let (id, mut bundle) = signed_bundle(&key);
+        bundle.seal_key = b64(&[9u8; 32]);
+        assert_eq!(verify_bundle(&id, &bundle), Err(SignError::BadSignature));
+    }
+
+    #[test]
     fn bundle_for_another_account_fails() {
         let key = SigningKey::generate(&mut OsRng);
         let (_, bundle) = signed_bundle(&key);
@@ -137,7 +154,12 @@ mod tests {
         let pub_b64 = b64(key.verifying_key().as_bytes());
         assert!(verify_identity(&id, &pub_b64, &auth_message(&nonce, &nonce), &auth_sig).is_ok());
         assert_eq!(
-            verify_identity(&id, &pub_b64, &binding_message(&id, &nonce), &auth_sig),
+            verify_identity(
+                &id,
+                &pub_b64,
+                &binding_message(&id, &nonce, &nonce),
+                &auth_sig
+            ),
             Err(SignError::BadSignature)
         );
     }

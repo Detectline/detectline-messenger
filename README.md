@@ -27,6 +27,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 
 - **No sign-up data.** You get a random account key. That key is your login. There is no username, email, phone number or recovery address.
 - **End-to-end encrypted.** Messages are encrypted on your machine with the Double Ratchet (Olm, via the audited [vodozemac](https://github.com/matrix-org/vodozemac) library). The relay only ever sees ciphertext.
+- **Sealed sender.** The relay delivers your messages without knowing they came from you. Each one is sent over a connection that never logs in, inside an envelope only the recipient can open.
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase. `/decoy` sets up a second, harmless vault that opens with a different passphrase.
@@ -167,7 +168,15 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 
 - Each client runs an Olm account (Curve25519 identity key, Ed25519 signing key, one-time keys). The client signs these keys with its long-term identity key and publishes the bundle to the relay, so a contact can check that the bundle really belongs to your account ID.
 - To message someone for the first time, the client fetches their bundle, verifies the signature, claims one of their one-time keys and opens an Olm session (X3DH followed by the Double Ratchet).
-- The first message carries the sender's account ID, identity public key and a signature binding them to the session key, all inside the ciphertext. The relay doesn't see who a message is from in the envelope.
+- Every message carries the sender's account ID, identity public key and a signature binding them to the session key, all inside the ciphertext.
+
+### Sealed sender
+
+- The client keeps two connections to the relay. The logged-in one publishes keys and receives messages. The anonymous one never logs in, and carries everything that would show who you talk to: fetching someone's keys, sending messages, typing indicators and call audio.
+- With the built-in Tor, the anonymous connection uses its own Tor circuit, so the two don't share an exit path. With `--proxy`, the client asks Tor for a separate circuit by using fresh SOCKS credentials.
+- Each Olm message is wrapped in a sealed envelope. The client creates a new X25519 key pair for every envelope, does Diffie-Hellman with the recipient's account seal key, and encrypts with XChaCha20-Poly1305 under a key derived with HKDF-SHA256. The envelope reveals nothing about the sender, not even the Olm session keys that a first message would otherwise show.
+- The seal key is derived from the account key, is the same on every device, and is published in each signed bundle. The sender's seal key travels inside the encrypted message, covered by the session-binding signature, so the recipient can reply.
+- A connection that has made an anonymous request can't log in afterwards, so the two kinds never mix.
 - Every frame on the wire, in both directions, is padded to a multiple of 1 KiB, so message length doesn't show what you said.
 
 ### Several devices
@@ -210,6 +219,7 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 - Holds key bundles and mailboxes in memory only. Restarting it erases everything.
 - Forwards call audio and typing indicators only to connected accounts and never stores them.
 - Delivers a message immediately if the recipient's device is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per device) and deletes it as soon as it's delivered.
+- Accepts bundle fetches and messages from connections that never log in. It knows where a message goes, not where it came from.
 - Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
 - Limits connection, message and key-fetch rates per connection.
 
@@ -247,7 +257,7 @@ Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tung
 No tool protects everything. Know the limits before you rely on it:
 
 - **The relay sees connections.** It knows which account is connected, when, and how much traffic flows. With the built-in Tor (the default) it doesn't learn your IP address.
-- **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them. `--nym` makes this much harder.
+- **Timing can link people.** Messages arrive on anonymous connections, but an operator watching closely could match one connection's activity to a logged-in account by timing: for example, a reply that leaves right after a message was delivered. Separate Tor circuits help, `--nym` helps more. Without Tor, both connections come from the same IP address and sealed sender protects much less.
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
 - **New devices don't see the past.** A device only receives messages sent after it first logged in, and contacts pick it up within about ten minutes (sooner if it messages them). The relay can see how many devices an account has.

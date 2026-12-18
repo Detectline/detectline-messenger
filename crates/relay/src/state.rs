@@ -273,6 +273,7 @@ mod tests {
             identity_key: String::new(),
             curve_key: device.into(),
             signing_key: String::new(),
+            seal_key: String::new(),
             signature: String::new(),
             one_time_keys: (0..keys)
                 .map(|i| OneTimeKey {

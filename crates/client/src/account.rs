@@ -67,9 +67,12 @@ impl AccountKey {
         let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), self.0.as_ref());
         let mut signing_seed = Zeroizing::new([0u8; 32]);
         let mut vault_key = Zeroizing::new([0u8; 32]);
+        let mut seal_secret = Zeroizing::new([0u8; 32]);
         hk.expand(b"identity-signing-key", signing_seed.as_mut())
             .expect("32 bytes is a valid HKDF length");
         hk.expand(b"vault-key", vault_key.as_mut())
+            .expect("32 bytes is a valid HKDF length");
+        hk.expand(b"seal-key", seal_secret.as_mut())
             .expect("32 bytes is a valid HKDF length");
         let signing = SigningKey::from_bytes(&signing_seed);
         let id = AccountId::from_identity_key(signing.verifying_key().as_bytes());
@@ -77,6 +80,7 @@ impl AccountKey {
             signing,
             id,
             vault_key,
+            seal_secret,
         }
     }
 }
@@ -93,9 +97,18 @@ pub struct Identity {
     signing: SigningKey,
     pub id: AccountId,
     vault_key: Zeroizing<[u8; 32]>,
+    seal_secret: Zeroizing<[u8; 32]>,
 }
 
 impl Identity {
+    /// The X25519 secret that opens sealed envelopes addressed to this account.
+    pub fn seal_secret(&self) -> &[u8; 32] {
+        &self.seal_secret
+    }
+
+    pub fn seal_key_bytes(&self) -> [u8; 32] {
+        crate::seal::public_key(&self.seal_secret)
+    }
     pub fn identity_key(&self) -> String {
         b64(self.signing.verifying_key().as_bytes())
     }

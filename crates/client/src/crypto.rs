@@ -1,7 +1,8 @@
 //! Olm sessions: bundles, encryption and decryption.
 
 use crate::account::Identity;
-use dlm_proto::encoding::{b64, unb64, unb64_array};
+use crate::seal;
+use dlm_proto::encoding::{b64, unb64_array};
 use dlm_proto::sign::{binding_message, bundle_message, verify_identity};
 use dlm_proto::{AccountId, Bundle, OneTimeKey};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use vodozemac::olm::{
     Account, AccountPickle, OlmMessage, PreKeyMessage, Session, SessionConfig, SessionPickle,
 };
 use vodozemac::Curve25519PublicKey;
+use zeroize::Zeroizing;
 
 const SESSIONS_PER_DEVICE: usize = 3;
 pub const ONE_TIME_KEYS: usize = 50;
@@ -90,6 +92,7 @@ struct Payload {
     from: AccountId,
     identity_key: String,
     curve_key: String,
+    seal_key: String,
     binding: String,
     #[serde(flatten)]
     content: Content,
@@ -100,6 +103,7 @@ pub struct Incoming {
     pub content: Content,
     pub identity_key: String,
     pub curve_key: String,
+    seal_key: [u8; 32],
 }
 
 struct Entry {
@@ -117,11 +121,14 @@ pub struct StoredSession {
 pub struct CryptoState {
     account: AccountPickle,
     sessions: Vec<(AccountId, Vec<StoredSession>)>,
+    #[serde(default)]
+    seal_keys: Vec<(AccountId, String)>,
 }
 
 pub struct Crypto {
     account: Account,
     sessions: HashMap<AccountId, Vec<Entry>>,
+    seal_keys: HashMap<AccountId, [u8; 32]>,
 }
 
 impl Default for Crypto {
@@ -135,6 +142,7 @@ impl Crypto {
         Self {
             account: Account::new(),
             sessions: HashMap::new(),
+            seal_keys: HashMap::new(),
         }
     }
 
@@ -153,9 +161,15 @@ impl Crypto {
                 (id, entries)
             })
             .collect();
+        let seal_keys = state
+            .seal_keys
+            .into_iter()
+            .filter_map(|(id, k)| Some((id, unb64_array::<32>(&k)?)))
+            .collect();
         Self {
             account: Account::from_pickle(state.account),
             sessions,
+            seal_keys,
         }
     }
 
@@ -177,11 +191,17 @@ impl Crypto {
         CryptoState {
             account: self.account.pickle(),
             sessions,
+            seal_keys: self.seal_keys.iter().map(|(id, k)| (*id, b64(k))).collect(),
         }
     }
 
     pub fn curve_key(&self) -> String {
         self.account.curve25519_key().to_base64()
+    }
+
+    /// Whether this client knows the account's seal key, needed to address a sealed envelope.
+    pub fn can_seal(&self, contact: &AccountId) -> bool {
+        self.seal_keys.contains_key(contact)
     }
 
     pub fn has_session(&self, contact: &AccountId, device: &str) -> bool {
@@ -236,15 +256,19 @@ impl Crypto {
                 key: key.to_base64(),
             });
         self.account.mark_keys_as_published();
+        let seal = identity.seal_key_bytes();
+        self.seal_keys.insert(identity.id, seal);
         let signature = identity.sign(&bundle_message(
             &identity.id,
             keys.curve25519.as_bytes(),
             keys.ed25519.as_bytes(),
+            &seal,
         ));
         Bundle {
             identity_key: identity.identity_key(),
             curve_key: keys.curve25519.to_base64(),
             signing_key: keys.ed25519.to_base64(),
+            seal_key: b64(&seal),
             signature,
             one_time_keys,
             fallback_key,
@@ -267,10 +291,12 @@ impl Crypto {
             .or(bundle.fallback_key.as_ref())
             .ok_or(CryptoError::NoKeys)?;
         let otk = Curve25519PublicKey::from_base64(&otk.key).map_err(|_| CryptoError::BadBundle)?;
+        let seal = unb64_array::<32>(&bundle.seal_key).ok_or(CryptoError::BadBundle)?;
         let session = self
             .account
             .create_outbound_session(SessionConfig::version_1(), curve, otk)
             .map_err(|_| CryptoError::BadBundle)?;
+        self.seal_keys.insert(contact, seal);
         self.insert(
             contact,
             Entry {
@@ -302,13 +328,20 @@ impl Crypto {
         device: &str,
         content: &Content,
     ) -> Result<String, CryptoError> {
+        let recipient_seal = if *to == identity.id {
+            identity.seal_key_bytes()
+        } else {
+            *self.seal_keys.get(to).ok_or(CryptoError::NoSession)?
+        };
         let curve_key = self.curve_key();
         let curve_bytes = unb64_array::<32>(&curve_key).ok_or(CryptoError::Malformed)?;
+        let seal = identity.seal_key_bytes();
         let payload = Payload {
             from: identity.id,
             identity_key: identity.identity_key(),
-            binding: identity.sign(&binding_message(&identity.id, &curve_bytes)),
+            binding: identity.sign(&binding_message(&identity.id, &curve_bytes, &seal)),
             curve_key,
+            seal_key: b64(&seal),
             content: content.clone(),
         };
         let plaintext = zeroize::Zeroizing::new(
@@ -324,21 +357,27 @@ impl Crypto {
             .encrypt(plaintext.as_slice())
             .map_err(|_| CryptoError::Malformed)?;
         let (kind, bytes) = message.to_parts();
-        Ok(format!("{kind}:{}", b64(&bytes)))
+        let inner = Zeroizing::new([[kind as u8].as_slice(), &bytes].concat());
+        seal::seal(&recipient_seal, &inner).ok_or(CryptoError::Malformed)
     }
 
-    pub fn decrypt(&mut self, ciphertext: &str) -> Result<Incoming, CryptoError> {
-        let (kind, body) = ciphertext.split_once(':').ok_or(CryptoError::Malformed)?;
-        let kind: usize = kind.parse().map_err(|_| CryptoError::Malformed)?;
-        let bytes = unb64(body).ok_or(CryptoError::Malformed)?;
-        let message = OlmMessage::from_parts(kind, &bytes).map_err(|_| CryptoError::Malformed)?;
-        if let Some(found) = self.try_existing(&message) {
-            return found;
+    /// Opens a sealed envelope addressed to this account, then the Olm message inside it.
+    pub fn decrypt(&mut self, identity: &Identity, sealed: &str) -> Result<Incoming, CryptoError> {
+        let inner = seal::open(identity.seal_secret(), sealed).ok_or(CryptoError::Malformed)?;
+        let (kind, bytes) = inner.split_first().ok_or(CryptoError::Malformed)?;
+        let message =
+            OlmMessage::from_parts(*kind as usize, bytes).map_err(|_| CryptoError::Malformed)?;
+        let result = match self.try_existing(&message) {
+            Some(found) => found,
+            None => match &message {
+                OlmMessage::PreKey(pre) => self.inbound(pre),
+                OlmMessage::Normal(_) => Err(CryptoError::Undecryptable),
+            },
+        };
+        if let Ok(incoming) = &result {
+            self.seal_keys.insert(incoming.from, incoming.seal_key);
         }
-        match &message {
-            OlmMessage::PreKey(pre) => self.inbound(pre),
-            OlmMessage::Normal(_) => Err(CryptoError::Undecryptable),
-        }
+        result
     }
 
     fn try_existing(&mut self, message: &OlmMessage) -> Option<Result<Incoming, CryptoError>> {
@@ -401,10 +440,11 @@ fn open(plain: &[u8], session_curve: &str) -> Result<Incoming, CryptoError> {
         return Err(CryptoError::Impostor);
     }
     let curve = unb64_array::<32>(&payload.curve_key).ok_or(CryptoError::Malformed)?;
+    let seal_key = unb64_array::<32>(&payload.seal_key).ok_or(CryptoError::Malformed)?;
     verify_identity(
         &payload.from,
         &payload.identity_key,
-        &binding_message(&payload.from, &curve),
+        &binding_message(&payload.from, &curve, &seal_key),
         &payload.binding,
     )
     .map_err(|_| CryptoError::Impostor)?;
@@ -413,6 +453,7 @@ fn open(plain: &[u8], session_curve: &str) -> Result<Incoming, CryptoError> {
         content: payload.content,
         identity_key: payload.identity_key,
         curve_key: payload.curve_key,
+        seal_key,
     })
 }
 
@@ -433,6 +474,14 @@ mod tests {
             identity: key.identity(),
             key,
             crypto: Crypto::new(),
+        }
+    }
+
+    impl Crypto {
+        fn clone_for_test(&self) -> Crypto {
+            Crypto::from_state(
+                serde_json::from_slice(&serde_json::to_vec(&self.state()).unwrap()).unwrap(),
+            )
         }
     }
 
@@ -465,7 +514,7 @@ mod tests {
                 &Content::text("hi bob"),
             )
             .unwrap();
-        let got = bob.crypto.decrypt(&c1).unwrap();
+        let got = bob.crypto.decrypt(&bob.identity, &c1).unwrap();
         assert_eq!(
             (got.from, got.content),
             (alice.identity.id, Content::text("hi bob"))
@@ -480,7 +529,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            alice.crypto.decrypt(&c2).unwrap().content,
+            alice.crypto.decrypt(&alice.identity, &c2).unwrap().content,
             Content::text("hi alice")
         );
         for i in 0..5 {
@@ -494,7 +543,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                bob.crypto.decrypt(&c).unwrap().content,
+                bob.crypto.decrypt(&bob.identity, &c).unwrap().content,
                 Content::text(format!("m{i}"))
             );
         }
@@ -513,7 +562,7 @@ mod tests {
                 &Content::text("once"),
             )
             .unwrap();
-        bob.crypto.decrypt(&c1).unwrap();
+        bob.crypto.decrypt(&bob.identity, &c1).unwrap();
         let c2 = bob
             .crypto
             .encrypt(
@@ -523,7 +572,7 @@ mod tests {
                 &Content::text("ok"),
             )
             .unwrap();
-        alice.crypto.decrypt(&c2).unwrap();
+        alice.crypto.decrypt(&alice.identity, &c2).unwrap();
         let c3 = alice
             .crypto
             .encrypt(
@@ -533,8 +582,8 @@ mod tests {
                 &Content::text("twice?"),
             )
             .unwrap();
-        bob.crypto.decrypt(&c3).unwrap();
-        assert!(bob.crypto.decrypt(&c3).is_err());
+        bob.crypto.decrypt(&bob.identity, &c3).unwrap();
+        assert!(bob.crypto.decrypt(&bob.identity, &c3).is_err());
     }
 
     #[test]
@@ -559,9 +608,12 @@ mod tests {
             from: alice.identity.id,
             identity_key: alice.identity.identity_key(),
             curve_key: mallory.crypto.curve_key(),
-            binding: mallory
-                .identity
-                .sign(&binding_message(&alice.identity.id, &curve)),
+            seal_key: b64(&mallory.identity.seal_key_bytes()),
+            binding: mallory.identity.sign(&binding_message(
+                &alice.identity.id,
+                &curve,
+                &mallory.identity.seal_key_bytes(),
+            )),
             content: Content::text("I'm Alice"),
         };
         let entry = mallory
@@ -576,9 +628,10 @@ mod tests {
             .encrypt(serde_json::to_vec(&forged).unwrap())
             .unwrap()
             .to_parts();
-        let ciphertext = format!("{kind}:{}", b64(&bytes));
+        let inner = [[kind as u8].as_slice(), &bytes].concat();
+        let ciphertext = seal::seal(&bob.identity.seal_key_bytes(), &inner).unwrap();
         assert_eq!(
-            bob.crypto.decrypt(&ciphertext).err(),
+            bob.crypto.decrypt(&bob.identity, &ciphertext).err(),
             Some(CryptoError::Impostor)
         );
     }
@@ -596,7 +649,7 @@ mod tests {
                 &Content::text("before"),
             )
             .unwrap();
-        bob.crypto.decrypt(&c1).unwrap();
+        bob.crypto.decrypt(&bob.identity, &c1).unwrap();
         let json = serde_json::to_vec(&bob.crypto.state()).unwrap();
         bob.crypto = Crypto::from_state(serde_json::from_slice(&json).unwrap());
         let c2 = alice
@@ -609,7 +662,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            bob.crypto.decrypt(&c2).unwrap().content,
+            bob.crypto.decrypt(&bob.identity, &c2).unwrap().content,
             Content::text("after")
         );
     }
@@ -633,7 +686,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            bob.crypto.decrypt(&c).unwrap().content,
+            bob.crypto.decrypt(&bob.identity, &c).unwrap().content,
             Content::text("via fallback")
         );
     }
@@ -653,7 +706,7 @@ mod tests {
                 .crypto
                 .encrypt(&alice.identity, &bob, &curve, &Content::text("hi"))
                 .unwrap();
-            let got = device.crypto.decrypt(&c).unwrap();
+            let got = device.crypto.decrypt(&device.identity, &c).unwrap();
             assert_eq!(
                 (got.content, got.curve_key),
                 (Content::text("hi"), alice.crypto.curve_key())
@@ -661,5 +714,34 @@ mod tests {
         }
         alice.crypto.forget_device(&bob, &phone.crypto.curve_key());
         assert_eq!(alice.crypto.devices(&bob), vec![laptop.crypto.curve_key()]);
+    }
+
+    #[test]
+    fn the_envelope_hides_the_sender() {
+        let (mut alice, mut bob) = (side(), side());
+        connect(&mut alice, &mut bob);
+        let c = alice
+            .crypto
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &bob.crypto.curve_key(),
+                &Content::text("hi"),
+            )
+            .unwrap();
+        assert!(c.starts_with("s:"));
+        let raw = dlm_proto::encoding::unb64(&c[2..]).unwrap();
+        let alice_curve = dlm_proto::encoding::unb64(&alice.crypto.curve_key()).unwrap();
+        assert!(!raw.windows(32).any(|w| w == alice_curve.as_slice()));
+        assert!(!c.contains(&alice.identity.identity_key()));
+        let mallory = side();
+        assert_eq!(
+            mallory
+                .crypto
+                .clone_for_test()
+                .decrypt(&mallory.identity, &c)
+                .err(),
+            Some(CryptoError::Malformed)
+        );
     }
 }
