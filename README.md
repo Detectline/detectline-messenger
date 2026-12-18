@@ -25,7 +25,7 @@
 
 Most messengers know who you are before you send a word: a phone number, an email, a contact list. Detectline Messenger starts from the other end. It asks for nothing, keeps nothing it doesn't have to, and is built so that the server couldn't read your messages even if it wanted to.
 
-- **No sign-up data.** Like a Mullvad account, you get a random account key. That key is your login. There is no username, email, phone number or recovery address.
+- **No sign-up data.** You get a random account key. That key is your login. There is no username, email, phone number or recovery address.
 - **End-to-end encrypted.** Messages are encrypted on your machine with the Double Ratchet (Olm, via the audited [vodozemac](https://github.com/matrix-org/vodozemac) library). The relay only ever sees ciphertext.
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
