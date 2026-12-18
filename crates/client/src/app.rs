@@ -139,15 +139,26 @@ fn now() -> String {
 
 impl Chat {
     pub fn open(identity: Arc<Identity>, vault: Option<Vault>) -> anyhow::Result<Self> {
-        let (crypto, contacts, settings) =
-            match vault.as_ref().map(|v| v.load(&identity)).transpose()? {
-                Some(Some(data)) => (
-                    Crypto::from_state(data.crypto),
-                    data.contacts,
-                    data.settings,
-                ),
-                _ => (Crypto::new(), Vec::new(), Settings::default()),
-            };
+        Self::unlock(identity, vault, "")
+    }
+
+    pub fn unlock(
+        identity: Arc<Identity>,
+        mut vault: Option<Vault>,
+        passphrase: &str,
+    ) -> anyhow::Result<Self> {
+        let loaded = match vault.as_mut() {
+            Some(v) => v.unlock(&identity, passphrase)?,
+            None => None,
+        };
+        let (crypto, contacts, settings) = match loaded {
+            Some(data) => (
+                Crypto::from_state(data.crypto),
+                data.contacts,
+                data.settings,
+            ),
+            _ => (Crypto::new(), Vec::new(), Settings::default()),
+        };
         Ok(Self {
             identity,
             crypto,
@@ -185,16 +196,39 @@ impl Chat {
         self.contacts.get(self.selected)
     }
 
-    fn save(&mut self) {
-        let Some(vault) = &self.vault else { return };
-        let data = VaultData {
+    fn vault_data(&self) -> VaultData {
+        VaultData {
             crypto: self.crypto.state(),
             contacts: self.contacts.clone(),
             settings: self.settings,
-        };
-        if let Err(e) = vault.save(&self.identity, &data) {
+        }
+    }
+
+    fn save(&mut self) {
+        let Some(vault) = &self.vault else { return };
+        if let Err(e) = vault.save(&self.identity, &self.vault_data()) {
             self.notice = Some(format!("Couldn't save the vault: {e}"));
         }
+    }
+
+    pub fn change_passphrase(&mut self, passphrase: &str) {
+        let data = self.vault_data();
+        let Some(vault) = &mut self.vault else {
+            self.notice = Some("There's no vault in ephemeral mode.".into());
+            return;
+        };
+        self.notice = Some(
+            match vault.set_passphrase(&self.identity, passphrase, &data) {
+                Ok(()) if passphrase.is_empty() => {
+                    "Passphrase removed. Your account key alone opens this vault now.".into()
+                }
+                Ok(()) => {
+                    "Passphrase set. You'll need it with your account key next time you log in."
+                        .into()
+                }
+                Err(e) => format!("Couldn't change the passphrase: {e}"),
+            },
+        );
     }
 
     fn system(&mut self, contact: AccountId, text: impl Into<String>) {
@@ -1012,7 +1046,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
@@ -1186,5 +1220,21 @@ mod tests {
         c.submit(&format!("/add {other} bob"));
         c.typing();
         assert!(!c.outbox.iter().any(|m| matches!(m, ClientMsg::Live { .. })));
+    }
+
+    #[test]
+    fn passphrase_protects_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = AccountKey::generate();
+        let identity = Arc::new(key.identity());
+        let mut c = Chat::open(identity.clone(), Some(Vault::new(dir.path(), &identity))).unwrap();
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} bob"));
+        c.change_passphrase("hunter2");
+        drop(c);
+        let vault = || Some(Vault::new(dir.path(), &identity));
+        assert!(Chat::open(identity.clone(), vault()).is_err());
+        let c = Chat::unlock(identity.clone(), vault(), "hunter2").unwrap();
+        assert_eq!(c.contacts[0].name, "bob");
     }
 }

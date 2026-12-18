@@ -29,7 +29,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **End-to-end encrypted.** Messages are encrypted on your machine with the Double Ratchet (Olm, via the audited [vodozemac](https://github.com/matrix-org/vodozemac) library). The relay only ever sees ciphertext.
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
-- **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
+- **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase.
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
@@ -126,6 +126,7 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `/verified`                | Mark the open contact as verified after comparing the safety number                   |
 | `/id`                      | Show your account ID                                                                  |
 | `/clear`                   | Clear the open conversation from the screen                                           |
+| `/passphrase`              | Set, change or remove the vault passphrase                                            |
 | `/burn`                    | Delete your vault from this machine and quit                                          |
 | `/quit` or `Ctrl+C`        | Quit                                                                                  |
 
@@ -193,8 +194,11 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 
 ### The vault
 
-- Stores your Olm account, sessions and contacts. Never your messages.
-- Encrypted with XChaCha20-Poly1305 using a key derived from your account key with HKDF-SHA256. A fresh random nonce is used on every save, and the file is replaced atomically.
+- Stores your Olm account, sessions, contacts and settings. Never your messages.
+- Encrypted with XChaCha20-Poly1305. The key comes from two things, combined with HKDF-SHA256: a key derived from your account key, and your passphrase stretched with Argon2id (64 MiB, 3 passes, random 16-byte salt). Without a passphrase the empty string is used, so the account key alone opens it. With one, the account key alone isn't enough, and the passphrase alone is useless.
+- If you log in and the vault is on this machine, the client asks for the passphrase. Press Enter if you didn't set one. `/passphrase` sets, changes or removes it; you type it twice in a masked prompt.
+- The file always has the same layout: a salt and two equal-sized slots, at least 256 KiB each. Your vault sits in one slot. The other is filled with random bytes, which can't be told apart from an encrypted slot. Even the length of the data inside a slot is hidden.
+- A fresh random nonce is used on every save, and the file is replaced atomically.
 - The file name is a hash of your account ID, so it doesn't reveal who it belongs to.
 - Secrets in memory are wiped (zeroized) when they are no longer needed, and core dumps are turned off on Linux and macOS so keys can't end up in a crash file.
 - On Linux and macOS the vault is readable only by you (`0600`). On Windows it lives in your user profile (`%LOCALAPPDATA%\detectline-messenger`).
