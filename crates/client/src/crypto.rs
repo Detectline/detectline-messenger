@@ -42,6 +42,7 @@ struct Payload {
 pub struct Incoming {
     pub from: AccountId,
     pub body: String,
+    pub identity_key: String,
     pub curve_key: String,
 }
 
@@ -328,6 +329,7 @@ fn open(plain: &[u8], session_curve: &str) -> Result<Incoming, CryptoError> {
     Ok(Incoming {
         from: payload.from,
         body: payload.body,
+        identity_key: payload.identity_key,
         curve_key: payload.curve_key,
     })
 }

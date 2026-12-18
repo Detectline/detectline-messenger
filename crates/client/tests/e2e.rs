@@ -1,0 +1,181 @@
+use dlm::account::AccountKey;
+use dlm::app::{Chat, LineKind, Status};
+use dlm::net::{self, NetConfig, NetEvent};
+use dlm::vault::Vault;
+use dlm_relay::{serve, Limits, Relay};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+struct Peer {
+    chat: Chat,
+    tx: Option<mpsc::Sender<dlm_proto::ClientMsg>>,
+    rx: mpsc::Receiver<NetEvent>,
+}
+
+impl Peer {
+    fn start(relay: &str, chat: Chat) -> Self {
+        let (tx, out_rx) = mpsc::channel(256);
+        let (ev_tx, rx) = mpsc::channel(256);
+        let cfg = NetConfig {
+            relay: relay.into(),
+            proxy: None,
+        };
+        net::spawn(cfg, chat.identity.clone(), out_rx, ev_tx);
+        Self {
+            chat,
+            tx: Some(tx),
+            rx,
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(tx) = &self.tx {
+            for m in self.chat.outbox.drain(..) {
+                tx.try_send(m).unwrap();
+            }
+        }
+    }
+
+    async fn pump(&mut self) {
+        self.flush();
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(50), self.rx.recv()).await
+        {
+            self.chat.on_net(ev);
+            self.flush();
+        }
+    }
+}
+
+async fn pump_until(peers: &mut [&mut Peer], mut done: impl FnMut(&[&mut Peer]) -> bool) {
+    for _ in 0..100 {
+        for p in peers.iter_mut() {
+            p.pump().await;
+        }
+        if done(peers) {
+            return;
+        }
+    }
+    panic!("condition not reached");
+}
+
+async fn relay() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, Arc::new(Relay::new(Limits::default()))));
+    format!("ws://{addr}")
+}
+
+fn received(chat: &Chat, from: &dlm_proto::AccountId) -> Vec<String> {
+    chat.lines
+        .get(from)
+        .into_iter()
+        .flatten()
+        .filter(|l| l.kind == LineKind::Received)
+        .map(|l| l.text.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn two_clients_talk_through_a_relay() {
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice_id, bob_id) = (alice.identity.id, bob.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit("hello bob");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[1].chat, &alice_id) == ["hello bob"]
+    })
+    .await;
+    assert!(alice.chat.lines[&bob_id]
+        .iter()
+        .any(|l| l.kind == LineKind::Sent));
+
+    bob.chat.select(0);
+    bob.chat.submit("/rename Alice");
+    bob.chat.submit("hi alice");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[0].chat, &bob_id) == ["hi alice"]
+    })
+    .await;
+
+    for i in 0..3 {
+        alice.chat.submit(&format!("m{i}"));
+    }
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[1].chat, &alice_id).len() == 4
+    })
+    .await;
+
+    alice.chat.submit("/verify");
+    bob.chat.submit("/verify");
+    let number = |c: &Chat, id| {
+        c.lines[&id]
+            .iter()
+            .rev()
+            .find(|l| l.text.starts_with("Safety number"))
+            .unwrap()
+            .text
+            .split(": ")
+            .nth(1)
+            .unwrap()[..71]
+            .to_string()
+    };
+    assert_eq!(number(&alice.chat, bob_id), number(&bob.chat, alice_id));
+}
+
+#[tokio::test]
+async fn offline_message_arrives_after_restart_with_vault() {
+    let url = relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bob_key = AccountKey::generate();
+    let bob_identity = Arc::new(bob_key.identity());
+    let bob_id = bob_identity.id;
+
+    // Bob logs in once so his keys are on the relay, then goes offline.
+    let mut bob = Peer::start(
+        &url,
+        Chat::open(
+            bob_identity.clone(),
+            Some(Vault::new(dir.path(), &bob_identity)),
+        )
+        .unwrap(),
+    );
+    pump_until(&mut [&mut bob], |p| p[0].chat.status == Status::Online).await;
+    bob.pump().await;
+    drop(bob);
+
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let alice_id = alice.identity.id;
+    let mut alice = Peer::start(&url, alice);
+    pump_until(&mut [&mut alice], |p| p[0].chat.status == Status::Online).await;
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit("while you were away");
+    pump_until(&mut [&mut alice], |p| {
+        p[0].chat.lines[&bob_id]
+            .iter()
+            .any(|l| l.kind == LineKind::Sent)
+    })
+    .await;
+
+    // Bob comes back from the vault, with the same account key typed in again.
+    let again = Arc::new(AccountKey::parse(&bob_key.display()).unwrap().identity());
+    let mut bob = Peer::start(
+        &url,
+        Chat::open(again.clone(), Some(Vault::new(dir.path(), &again))).unwrap(),
+    );
+    pump_until(&mut [&mut bob], |p| {
+        received(&p[0].chat, &alice_id) == ["while you were away"]
+    })
+    .await;
+}

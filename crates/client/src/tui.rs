@@ -1,0 +1,547 @@
+//! Terminal screens: drawing and key handling.
+
+use crate::account::AccountKey;
+use crate::app::{Chat, LineKind, Status, MAX_MESSAGE_CHARS};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
+use ratatui::Frame;
+use zeroize::Zeroizing;
+
+const ACCENT: Color = Color::Rgb(167, 139, 250);
+const ACCENT_2: Color = Color::Rgb(224, 128, 214);
+const MUTED: Color = Color::Rgb(128, 128, 150);
+const DANGER: Color = Color::Rgb(248, 113, 113);
+const OK: Color = Color::Rgb(74, 222, 128);
+
+pub enum Screen {
+    Welcome {
+        selected: usize,
+    },
+    NewKey {
+        key: AccountKey,
+        typed: Zeroizing<String>,
+        error: Option<String>,
+    },
+    Login {
+        input: Zeroizing<String>,
+        error: Option<String>,
+    },
+    Chat(Box<Chat>),
+}
+
+pub struct Ui {
+    pub screen: Screen,
+    pub input: String,
+    pub scroll: usize,
+    pub relay: String,
+}
+
+pub enum Action {
+    None,
+    Quit,
+    Login(AccountKey),
+}
+
+impl Ui {
+    pub fn new(relay: String) -> Self {
+        Self {
+            screen: Screen::Welcome { selected: 0 },
+            input: String::new(),
+            scroll: 0,
+            relay,
+        }
+    }
+
+    pub fn handle(&mut self, event: Event) -> Action {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Paste(text) => {
+                self.paste(&text);
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        match &mut self.screen {
+            Screen::Login { input, .. } => input.push_str(&clean),
+            Screen::NewKey { typed, .. } => typed.push_str(&clean),
+            Screen::Chat(_) => {
+                let room = MAX_MESSAGE_CHARS.saturating_sub(self.input.chars().count());
+                self.input.extend(clean.chars().take(room));
+            }
+            Screen::Welcome { .. } => {}
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Action::Quit;
+        }
+        match &mut self.screen {
+            Screen::Welcome { selected } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(2),
+                KeyCode::Esc | KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Enter => match selected {
+                    0 => {
+                        self.screen = Screen::NewKey {
+                            key: AccountKey::generate(),
+                            typed: Zeroizing::new(String::new()),
+                            error: None,
+                        }
+                    }
+                    1 => {
+                        self.screen = Screen::Login {
+                            input: Zeroizing::new(String::new()),
+                            error: None,
+                        }
+                    }
+                    _ => return Action::Quit,
+                },
+                _ => {}
+            },
+            Screen::NewKey {
+                key: account,
+                typed,
+                error,
+            } => match key.code {
+                KeyCode::Esc => self.screen = Screen::Welcome { selected: 0 },
+                KeyCode::Backspace => {
+                    typed.pop();
+                }
+                KeyCode::Char(c) => typed.push(c),
+                KeyCode::Enter => {
+                    let shown = account.display();
+                    let last = shown.rsplit('-').next().unwrap_or_default().to_string();
+                    if typed.trim().eq_ignore_ascii_case(&last) {
+                        let Screen::NewKey { key, .. } =
+                            std::mem::replace(&mut self.screen, Screen::Welcome { selected: 0 })
+                        else {
+                            unreachable!()
+                        };
+                        return Action::Login(key);
+                    }
+                    *error = Some("That doesn't match the last group of your key.".into());
+                }
+                _ => {}
+            },
+            Screen::Login { input, error } => match key.code {
+                KeyCode::Esc => self.screen = Screen::Welcome { selected: 1 },
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Enter => match AccountKey::parse(input) {
+                    Ok(key) => return Action::Login(key),
+                    Err(e) => *error = Some(e.to_string()),
+                },
+                _ => {}
+            },
+            Screen::Chat(chat) => match key.code {
+                KeyCode::Enter => {
+                    let text = std::mem::take(&mut self.input);
+                    chat.notice = None;
+                    chat.submit(&text);
+                    self.scroll = 0;
+                }
+                KeyCode::Backspace => {
+                    self.input.pop();
+                }
+                KeyCode::Esc => self.input.clear(),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.input.clear()
+                }
+                KeyCode::Tab => {
+                    chat.select_next(true);
+                    self.scroll = 0;
+                }
+                KeyCode::BackTab => {
+                    chat.select_next(false);
+                    self.scroll = 0;
+                }
+                KeyCode::PageUp => self.scroll += 5,
+                KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
+                KeyCode::Char(c) if self.input.chars().count() < MAX_MESSAGE_CHARS => {
+                    self.input.push(c)
+                }
+                _ => {}
+            },
+        }
+        Action::None
+    }
+
+    pub fn draw(&self, f: &mut Frame) {
+        match &self.screen {
+            Screen::Welcome { selected } => self.draw_welcome(f, *selected),
+            Screen::NewKey { key, typed, error } => draw_new_key(f, key, typed, error.as_deref()),
+            Screen::Login { input, error } => draw_login(f, input, error.as_deref()),
+            Screen::Chat(chat) => self.draw_chat(f, chat),
+        }
+    }
+
+    fn draw_welcome(&self, f: &mut Frame, selected: usize) {
+        let area = centered(f.area(), 62, 16);
+        f.render_widget(Clear, area);
+        let options = ["Create account", "Log in with account key", "Quit"];
+        let mut lines = vec![
+            Line::default(),
+            brand(),
+            Line::from(Span::styled(
+                "End-to-end encrypted. No email, no phone, no logs.",
+                Style::new().fg(MUTED),
+            ))
+            .alignment(Alignment::Center),
+            Line::default(),
+        ];
+        for (i, label) in options.iter().enumerate() {
+            let style = if i == selected {
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            lines.push(
+                Line::from(Span::styled(format!("  {label}  "), style))
+                    .alignment(Alignment::Center),
+            );
+            lines.push(Line::default());
+        }
+        lines.push(
+            Line::from(Span::styled(
+                format!("Relay: {}", self.relay),
+                Style::new().fg(MUTED),
+            ))
+            .alignment(Alignment::Center),
+        );
+        lines.push(hint("↑↓ choose · Enter select · Esc quit"));
+        f.render_widget(Paragraph::new(lines).block(frame_block("")), area);
+    }
+
+    fn draw_chat(&self, f: &mut Frame, chat: &Chat) {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .split(f.area());
+        f.render_widget(Paragraph::new(top_bar(chat)), rows[0]);
+
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(30), Constraint::Min(20)])
+            .split(rows[1]);
+        draw_contacts(f, chat, cols[0]);
+        self.draw_messages(f, chat, cols[1]);
+
+        let title = match chat.current() {
+            Some(c) => format!(" To {} ", c.name),
+            None => " /add <account ID> <name> to start ".into(),
+        };
+        let input = Paragraph::new(self.input.as_str())
+            .block(frame_block(&title))
+            .wrap(Wrap { trim: false });
+        f.render_widget(input, rows[2]);
+        let width = rows[2].width.saturating_sub(2) as usize;
+        if width > 0 {
+            let chars = self.input.chars().count();
+            let x = rows[2].x + 1 + (chars % width) as u16;
+            let y = rows[2].y + 1 + ((chars / width) as u16).min(rows[2].height.saturating_sub(3));
+            f.set_cursor_position((x, y));
+        }
+
+        let footer = match &chat.notice {
+            Some(n) => Line::from(Span::styled(n.as_str(), Style::new().fg(ACCENT_2))),
+            None => Line::from(Span::styled(
+                "Enter send · Tab switch · PgUp/PgDn scroll · /help · Ctrl+C quit",
+                Style::new().fg(MUTED),
+            )),
+        };
+        f.render_widget(Paragraph::new(footer), rows[3]);
+    }
+
+    fn draw_messages(&self, f: &mut Frame, chat: &Chat, area: Rect) {
+        let Some(contact) = chat.current() else {
+            let text = vec![
+                Line::default(),
+                Line::from("No conversations yet."),
+                Line::default(),
+                Line::from(vec![
+                    Span::raw("Your account ID: "),
+                    Span::styled(
+                        chat.identity.id.to_string(),
+                        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    "Share it with the people you want to talk to.",
+                    Style::new().fg(MUTED),
+                )),
+                Line::default(),
+                Line::from("Add someone with /add <account ID> <name>."),
+            ];
+            f.render_widget(
+                Paragraph::new(text)
+                    .block(frame_block(" Messages "))
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+            return;
+        };
+        let mark = if contact.verified {
+            " ✓ verified"
+        } else {
+            " · not verified"
+        };
+        let title = format!(" {}{} ", contact.name, mark);
+        let mut lines = Vec::new();
+        for l in chat.lines.get(&contact.id).into_iter().flatten() {
+            let time = Span::styled(format!("{} ", l.time), Style::new().fg(MUTED));
+            let line = match l.kind {
+                LineKind::System => Line::from(vec![
+                    time,
+                    Span::styled(
+                        l.text.as_str(),
+                        Style::new().fg(MUTED).add_modifier(Modifier::ITALIC),
+                    ),
+                ]),
+                LineKind::Received => Line::from(vec![
+                    time,
+                    Span::styled(
+                        format!("{}: ", contact.name),
+                        Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(l.text.as_str()),
+                ]),
+                kind => {
+                    let (state, color) = match kind {
+                        LineKind::Pending => (" …", MUTED),
+                        LineKind::Failed => (" ✗ not sent", DANGER),
+                        _ => (" ✓", OK),
+                    };
+                    Line::from(vec![
+                        time,
+                        Span::styled(
+                            "You: ",
+                            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(l.text.as_str()),
+                        Span::styled(state, Style::new().fg(color)),
+                    ])
+                }
+            };
+            lines.push(line);
+        }
+        let inner_w = area.width.saturating_sub(2).max(1) as usize;
+        let inner_h = area.height.saturating_sub(2) as usize;
+        let total: usize = lines
+            .iter()
+            .map(|l| l.width().max(1).div_ceil(inner_w))
+            .sum();
+        let max_scroll = total.saturating_sub(inner_h);
+        let offset = max_scroll.saturating_sub(self.scroll.min(max_scroll));
+        let para = Paragraph::new(lines)
+            .block(frame_block(&title))
+            .wrap(Wrap { trim: false })
+            .scroll((offset.min(u16::MAX as usize) as u16, 0));
+        f.render_widget(para, area);
+    }
+}
+
+fn brand() -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            "detectline ",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " messenger ",
+            Style::new()
+                .fg(Color::White)
+                .bg(ACCENT_2)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+    .alignment(Alignment::Center)
+}
+
+fn hint(text: &str) -> Line<'_> {
+    Line::from(Span::styled(text, Style::new().fg(MUTED))).alignment(Alignment::Center)
+}
+
+fn frame_block(title: &str) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            title,
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn draw_new_key(f: &mut Frame, key: &AccountKey, typed: &str, error: Option<&str>) {
+    let area = centered(f.area(), 76, 20);
+    f.render_widget(Clear, area);
+    let shown = key.display();
+    let groups: Vec<&str> = shown.split('-').collect();
+    let (a, b) = groups.split_at(groups.len().div_ceil(2));
+    let key_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let mut lines = vec![
+        Line::default(),
+        brand(),
+        Line::default(),
+        Line::from("This is your account key. It is the only way to log in.")
+            .alignment(Alignment::Center),
+        Line::from(Span::styled(
+            "Write it down and keep it safe. Nobody can recover it for you.",
+            Style::new().fg(MUTED),
+        ))
+        .alignment(Alignment::Center),
+        Line::default(),
+        Line::from(Span::styled(a.join("-"), key_style)).alignment(Alignment::Center),
+        Line::from(Span::styled(b.join("-"), key_style)).alignment(Alignment::Center),
+        Line::default(),
+        Line::from("To continue, type the last group of the key:").alignment(Alignment::Center),
+        Line::from(Span::styled(
+            format!("[ {typed:<4} ]"),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .alignment(Alignment::Center),
+    ];
+    if let Some(e) = error {
+        lines.push(
+            Line::from(Span::styled(e, Style::new().fg(DANGER))).alignment(Alignment::Center),
+        );
+    }
+    lines.push(Line::default());
+    lines.push(hint("Enter continue · Esc back"));
+    f.render_widget(
+        Paragraph::new(lines).block(frame_block(" New account ")),
+        area,
+    );
+}
+
+fn draw_login(f: &mut Frame, input: &str, error: Option<&str>) {
+    let area = centered(f.area(), 70, 14);
+    f.render_widget(Clear, area);
+    let count = input.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    let masked = "•".repeat(count.min(56));
+    let mut lines = vec![
+        Line::default(),
+        brand(),
+        Line::default(),
+        Line::from("Paste or type your account key.").alignment(Alignment::Center),
+        Line::default(),
+        Line::from(Span::styled(
+            if masked.is_empty() {
+                "…".to_string()
+            } else {
+                masked
+            },
+            Style::new().fg(ACCENT),
+        ))
+        .alignment(Alignment::Center),
+        Line::from(Span::styled(format!("{count}/56"), Style::new().fg(MUTED)))
+            .alignment(Alignment::Center),
+    ];
+    if let Some(e) = error {
+        lines.push(
+            Line::from(Span::styled(e, Style::new().fg(DANGER))).alignment(Alignment::Center),
+        );
+    }
+    lines.push(Line::default());
+    lines.push(hint("Enter log in · Esc back"));
+    f.render_widget(Paragraph::new(lines).block(frame_block(" Log in ")), area);
+}
+
+fn top_bar(chat: &Chat) -> Line<'_> {
+    let (status, color) = match &chat.status {
+        Status::Online => ("● online".to_string(), OK),
+        Status::Connecting => ("◌ connecting".to_string(), MUTED),
+        Status::Offline(reason) => (format!("○ offline: {reason}"), DANGER),
+        Status::Replaced => ("○ logged in elsewhere".to_string(), DANGER),
+    };
+    let mut spans = vec![
+        Span::styled(
+            " detectline ",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " messenger ",
+            Style::new()
+                .fg(Color::White)
+                .bg(ACCENT_2)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  ID "),
+        Span::styled(
+            chat.identity.id.to_string(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(status, Style::new().fg(color)),
+    ];
+    if chat.ephemeral() {
+        spans.push(Span::styled("  ephemeral", Style::new().fg(ACCENT_2)));
+    }
+    Line::from(spans)
+}
+
+fn draw_contacts(f: &mut Frame, chat: &Chat, area: Rect) {
+    let items: Vec<ListItem> = chat
+        .contacts
+        .iter()
+        .map(|c| {
+            let unread = chat.unread.get(&c.id).copied().unwrap_or(0);
+            let mut spans = vec![Span::raw(c.name.clone())];
+            if c.verified {
+                spans.push(Span::styled(" ✓", Style::new().fg(OK)));
+            }
+            if unread > 0 {
+                spans.push(Span::styled(
+                    format!(" ({unread})"),
+                    Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(frame_block(" Contacts "))
+        .highlight_style(
+            Style::new()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("› ");
+    let mut state = ListState::default();
+    if !chat.contacts.is_empty() {
+        state.select(Some(chat.selected));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}

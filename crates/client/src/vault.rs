@@ -30,6 +30,8 @@ pub struct Contact {
     pub id: AccountId,
     pub name: String,
     pub verified: bool,
+    #[serde(default)]
+    pub identity_key: Option<String>,
     pub curve_key: Option<String>,
 }
 
@@ -193,6 +195,7 @@ mod tests {
                 id: AccountKey::generate().identity().id,
                 name: "bob".into(),
                 verified: true,
+                identity_key: None,
                 curve_key: None,
             }],
         }

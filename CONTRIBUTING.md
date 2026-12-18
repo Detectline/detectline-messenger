@@ -21,7 +21,7 @@ Name branches with a prefix: `feat/…`, `fix/…`, `docs/…` or `chore/…`.
 
 ## Setup
 
-You need Rust 1.85 or newer ([rustup](https://rustup.rs)).
+You need Rust 1.96 or newer ([rustup](https://rustup.rs)).
 
 ```bash
 cargo build
