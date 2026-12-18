@@ -31,6 +31,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
+- **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
 - **Tor built in.** The client carries its own Tor (Arti), so your IP address stays hidden without installing anything else. Relays can run as onion services.
 - **Mixnet mode.** For the strongest protection against traffic analysis, route through the Nym mixnet with `dlm-nym`.
@@ -111,6 +112,7 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels |
 | `/play`                    | Play the last voice message in the conversation                     |
 | `/call` / `/answer`        | Call the open contact / answer an incoming call                     |
+| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                   |
 | `/hangup` / `/mute`        | End or decline a call / mute your microphone                        |
 | `/add <account ID> [name]` | Add a contact                                                       |
 | `/rename <name>`           | Rename the open contact                                             |
@@ -157,6 +159,12 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 - Packets travel through the relay as real-time streams: forwarded only while the recipient is online and never stored. There is no WebRTC or direct connection, so no IP address ever reaches the other side.
 - A small jitter buffer reorders packets and Opus conceals lost ones. Over Tor expect around half a second to a second of delay.
 
+### Voice masking
+
+- The mask runs on your machine, on the raw audio, before it's encoded and encrypted. Nobody else ever receives your real voice.
+- `deep` and `high` shift pitch by five semitones down or up with a streaming pitch shifter (two crossfaded read heads over a delay line), which moves formants along with the pitch. `robot` shifts down three semitones and adds a 60 Hz ring modulator.
+- It applies to voice messages and to calls, and can be changed in the middle of a call. The status bar shows the active mask.
+
 ### The relay
 
 - Holds key bundles and mailboxes in memory only. Restarting it erases everything.
@@ -193,7 +201,7 @@ No tool protects everything. Know the limits before you rely on it:
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
 - **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
-- **Your voice is yours.** Calls and voice messages hide your network identity, not your voice. Anyone you talk to can recognize or record it.
+- **Your voice can give you away.** Calls and voice messages hide your network identity. `/voicemask` makes casual recognition much harder, but a pitch shift can be partly undone by someone who knows what they're doing, and your accent, words and way of speaking stay the same. If your voice must not be recognized, type instead.
 - **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
 - **Not independently audited.** vodozemac has been audited; this application has not.
 
