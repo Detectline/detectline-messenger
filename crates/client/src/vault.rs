@@ -38,6 +38,8 @@ pub enum VaultError {
     Corrupt,
     #[error("the vault isn't unlocked")]
     NotUnlocked,
+    #[error("the decoy passphrase must be different from this vault's passphrase")]
+    SamePassphrase,
     #[error("vault I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -191,6 +193,30 @@ impl Vault {
         unlocked.key = slot_key(identity, passphrase, &unlocked.salt);
         let unlocked = self.unlocked.as_ref().ok_or(VaultError::NotUnlocked)?;
         self.write_slot(identity, unlocked, unlocked.slot, data)
+    }
+
+    /// Writes a separate vault into the other slot, opened by `passphrase`. Replaces any decoy
+    /// that was there before.
+    pub fn create_decoy(
+        &self,
+        identity: &Identity,
+        passphrase: &str,
+        data: &VaultData,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.unlocked.as_ref().ok_or(VaultError::NotUnlocked)?;
+        let key = slot_key(identity, passphrase, &unlocked.salt);
+        if *key.key == *unlocked.key.key {
+            return Err(VaultError::SamePassphrase);
+        }
+        let decoy = Unlocked {
+            salt: unlocked.salt,
+            key,
+            slot: 1 - unlocked.slot,
+        };
+        if !self.exists() {
+            self.write_slot(identity, unlocked, unlocked.slot, data)?;
+        }
+        self.write_slot(identity, &decoy, decoy.slot, data)
     }
 
     fn write_slot(
@@ -559,5 +585,37 @@ mod tests {
         vault.save(&identity, &data("bob")).unwrap();
         vault.burn().unwrap();
         assert!(!vault.exists());
+    }
+
+    #[test]
+    fn decoy_opens_with_its_own_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = AccountKey::generate().identity();
+        let real = fresh(dir.path(), &identity, "real");
+        real.save(&identity, &data("alice")).unwrap();
+        let size = fs::metadata(real.path()).unwrap().len();
+        assert!(matches!(
+            real.create_decoy(&identity, "real", &data("x")),
+            Err(VaultError::SamePassphrase)
+        ));
+        real.create_decoy(&identity, "decoy", &data("grandma"))
+            .unwrap();
+        real.save(&identity, &data("alice")).unwrap();
+        assert_eq!(fs::metadata(real.path()).unwrap().len(), size);
+
+        let open = |pass| {
+            Vault::new(dir.path(), &identity)
+                .unlock(&identity, pass)
+                .map(|d| d.unwrap().contacts[0].name.clone())
+        };
+        assert_eq!(open("real").unwrap(), "alice");
+        assert_eq!(open("decoy").unwrap(), "grandma");
+        assert!(open("").is_err());
+
+        let mut decoy = Vault::new(dir.path(), &identity);
+        decoy.unlock(&identity, "decoy").unwrap();
+        decoy.save(&identity, &data("aunt")).unwrap();
+        assert_eq!(open("real").unwrap(), "alice");
+        assert_eq!(open("decoy").unwrap(), "aunt");
     }
 }
