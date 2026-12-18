@@ -33,6 +33,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Panic key.** `Ctrl+X` wipes the screen, drops every message and key from memory, disconnects and locks the app in one keystroke.
+- **Several devices.** Log in with the same account key on up to five machines. Messages reach all of them, and what you send from one shows up on the others.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
@@ -131,6 +132,8 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `/remove`                  | Remove the open contact and forget its session                                           |
 | `/verify`                  | Show the safety number to compare with your contact                                      |
 | `/verified`                | Mark the open contact as verified after comparing the safety number                      |
+| `/devices`                 | List this account's other devices                                                        |
+| `/unlink <number>`         | Remove one of your devices from the relay                                                |
 | `/id`                      | Show your account ID                                                                     |
 | `/clear`                   | Clear the open conversation from the screen                                              |
 | `/passphrase`              | Set, change or remove the vault passphrase                                               |
@@ -139,7 +142,7 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `Ctrl+X`                   | Panic key: wipe the screen and memory, disconnect and lock (or quit with `--panic-exit`) |
 | `/quit` or `Ctrl+C`        | Quit                                                                                     |
 
-**Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact logs in on a new device, the client tells you.
+**Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact adds a new device, the client tells you. Every device's keys are signed by the account's identity key, so one verification covers all of them.
 
 ## How it works
 
@@ -158,7 +161,7 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ### Logging in
 
-The relay sends a random 32-byte challenge. The client signs it, with a domain separation label, using the identity key. The relay checks the signature against the public key, and that the public key hashes to the claimed account ID. No password or key ever crosses the network.
+The relay sends a random 32-byte challenge. The client signs it together with its device key (the Curve25519 key of its Olm account), with a domain separation label, using the identity key. The relay checks the signature against the public key, and that the public key hashes to the claimed account ID. No password or key ever crosses the network.
 
 ### Sessions and messages
 
@@ -166,6 +169,15 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 - To message someone for the first time, the client fetches their bundle, verifies the signature, claims one of their one-time keys and opens an Olm session (X3DH followed by the Double Ratchet).
 - The first message carries the sender's account ID, identity public key and a signature binding them to the session key, all inside the ciphertext. The relay doesn't see who a message is from in the envelope.
 - Every frame on the wire, in both directions, is padded to a multiple of 1 KiB, so message length doesn't show what you said.
+
+### Several devices
+
+- Every device has its own Olm account and its own vault, so a device is identified by its Curve25519 key. Log in on another machine with the same account key and it becomes a new device; there's nothing to pair.
+- The relay keeps one key bundle and one mailbox per device, up to five devices per account. When a sixth device publishes its keys, the one that logged in longest ago is dropped along with its mailbox. Devices that don't log in for 30 days expire.
+- Sending a message means encrypting it separately for each of the recipient's devices, with a separate Olm session for each. The client refreshes a contact's device list every ten minutes. Fetching it claims a one-time key only for devices it doesn't have a session with yet.
+- A copy of everything you send goes, end-to-end encrypted, to your own other devices, so each one shows the whole conversation. A new device introduces itself to your others when it first logs in.
+- Calls ring on every device. The first one to answer takes the call and the others stop ringing.
+- `/devices` lists your other devices and `/unlink <number>` removes one from the relay, for example a lost laptop. In `--ephemeral` mode the device removes itself when you `/quit`, and `/burn` does the same.
 
 ### Calls
 
@@ -197,7 +209,7 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 
 - Holds key bundles and mailboxes in memory only. Restarting it erases everything.
 - Forwards call audio and typing indicators only to connected accounts and never stores them.
-- Delivers a message immediately if the recipient is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per account) and deletes it as soon as it's delivered.
+- Delivers a message immediately if the recipient's device is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per device) and deletes it as soon as it's delivered.
 - Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
 - Limits connection, message and key-fetch rates per connection.
 
@@ -238,7 +250,7 @@ No tool protects everything. Know the limits before you rely on it:
 - **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them. `--nym` makes this much harder.
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
-- **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
+- **New devices don't see the past.** A device only receives messages sent after it first logged in, and contacts pick it up within about ten minutes (sooner if it messages them). The relay can see how many devices an account has.
 - **Your voice can give you away.** Calls and voice messages hide your network identity. `/voicemask` makes casual recognition much harder, but a pitch shift can be partly undone by someone who knows what they're doing, and your accent, words and way of speaking stay the same. If your voice must not be recognized, type instead.
 - **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
 - **A decoy isn't magic.** Someone who copies your vault file before and after you use it can see which slot changed. Your contacts' clients also know who you really talk to, and the relay can see that messages arrive for you that the open vault never picks up.

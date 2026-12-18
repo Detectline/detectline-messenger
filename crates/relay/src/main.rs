@@ -31,7 +31,7 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     mailbox_max: usize,
 
-    /// Print aggregate counts (connections, accounts, queued messages) every N minutes. 0 is off.
+    /// Print aggregate counts (connections, devices, queued messages) every N minutes. 0 is off.
     #[arg(long, default_value_t = 0)]
     stats_minutes: u64,
 }
@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 tick.tick().await;
                 let (online, accounts, queued) = stats.counts();
-                println!("online {online}, bundles {accounts}, queued {queued}");
+                println!("online {online}, devices {accounts}, queued {queued}");
             }
         });
     }

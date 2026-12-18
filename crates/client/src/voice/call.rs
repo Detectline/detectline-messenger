@@ -166,6 +166,7 @@ pub struct CallEngine {
 impl CallEngine {
     pub fn start(
         peer: AccountId,
+        device: String,
         key: MediaKey,
         out: tokio::sync::mpsc::Sender<ClientMsg>,
     ) -> anyhow::Result<Self> {
@@ -211,7 +212,11 @@ impl CallEngine {
                         frames.push(packet);
                         if frames.len() == FRAMES_PER_PACKET {
                             if let Some(data) = key.seal(seq, &frames) {
-                                let _ = out.try_send(ClientMsg::Stream { to: peer, data });
+                                let _ = out.try_send(ClientMsg::Stream {
+                                    to: peer,
+                                    device: device.clone(),
+                                    data,
+                                });
                             }
                             seq = seq.wrapping_add(1);
                             frames.clear();

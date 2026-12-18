@@ -10,7 +10,7 @@ pub use frame::{decode_frame, encode_frame, FrameError};
 pub use id::{AccountId, IdError};
 pub use msg::{Bundle, ClientMsg, ErrorCode, OneTimeKey, ServerMsg};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 pub const PAD_BLOCK: usize = 1024;
 
@@ -21,3 +21,5 @@ pub const MAX_CIPHERTEXT: usize = 48 * 1024;
 pub const MAX_ONE_TIME_KEYS: usize = 100;
 
 pub const MAX_STREAM_DATA: usize = 2048;
+
+pub const MAX_DEVICES: usize = 5;

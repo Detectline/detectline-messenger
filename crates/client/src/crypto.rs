@@ -11,7 +11,7 @@ use vodozemac::olm::{
 };
 use vodozemac::Curve25519PublicKey;
 
-const SESSIONS_PER_CONTACT: usize = 3;
+const SESSIONS_PER_DEVICE: usize = 3;
 pub const ONE_TIME_KEYS: usize = 50;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -66,6 +66,13 @@ pub enum Content {
     CallEnd {
         call: String,
     },
+    /// A copy of something this account sent from another of its devices.
+    Sent {
+        to: AccountId,
+        message: Box<Content>,
+    },
+    /// Introduces a new device to the account's other devices.
+    Device,
 }
 
 impl Content {
@@ -177,12 +184,31 @@ impl Crypto {
         self.account.curve25519_key().to_base64()
     }
 
-    pub fn has_session(&self, contact: &AccountId) -> bool {
-        self.sessions.get(contact).is_some_and(|s| !s.is_empty())
+    pub fn has_session(&self, contact: &AccountId, device: &str) -> bool {
+        self.sessions
+            .get(contact)
+            .is_some_and(|s| s.iter().any(|e| e.remote_curve == device))
+    }
+
+    /// Devices of this account there is a session with.
+    pub fn devices(&self, contact: &AccountId) -> Vec<String> {
+        let mut devices: Vec<String> = Vec::new();
+        for e in self.sessions.get(contact).into_iter().flatten() {
+            if !devices.contains(&e.remote_curve) {
+                devices.push(e.remote_curve.clone());
+            }
+        }
+        devices
     }
 
     pub fn forget(&mut self, contact: &AccountId) {
         self.sessions.remove(contact);
+    }
+
+    pub fn forget_device(&mut self, contact: &AccountId, device: &str) {
+        if let Some(list) = self.sessions.get_mut(contact) {
+            list.retain(|e| e.remote_curve != device);
+        }
     }
 
     pub fn bundle(&mut self, identity: &Identity) -> Bundle {
@@ -257,14 +283,23 @@ impl Crypto {
 
     fn insert(&mut self, contact: AccountId, entry: Entry) {
         let list = self.sessions.entry(contact).or_default();
+        let device = entry.remote_curve.clone();
         list.insert(0, entry);
-        list.truncate(SESSIONS_PER_CONTACT);
+        let mut seen = 0;
+        list.retain(|e| {
+            if e.remote_curve != device {
+                return true;
+            }
+            seen += 1;
+            seen <= SESSIONS_PER_DEVICE
+        });
     }
 
     pub fn encrypt(
         &mut self,
         identity: &Identity,
         to: &AccountId,
+        device: &str,
         content: &Content,
     ) -> Result<String, CryptoError> {
         let curve_key = self.curve_key();
@@ -282,7 +317,7 @@ impl Crypto {
         let entry = self
             .sessions
             .get_mut(to)
-            .and_then(|l| l.first_mut())
+            .and_then(|l| l.iter_mut().find(|e| e.remote_curve == device))
             .ok_or(CryptoError::NoSession)?;
         let message = entry
             .session
@@ -387,13 +422,25 @@ mod tests {
     use crate::account::AccountKey;
 
     struct Side {
+        key: AccountKey,
         identity: Identity,
         crypto: Crypto,
     }
 
     fn side() -> Side {
+        let key = AccountKey::generate();
         Side {
-            identity: AccountKey::generate().identity(),
+            identity: key.identity(),
+            key,
+            crypto: Crypto::new(),
+        }
+    }
+
+    fn another_device(of: &Side) -> Side {
+        let key = AccountKey::parse(&of.key.display()).unwrap();
+        Side {
+            identity: key.identity(),
+            key,
             crypto: Crypto::new(),
         }
     }
@@ -411,7 +458,12 @@ mod tests {
         connect(&mut alice, &mut bob);
         let c1 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, &Content::text("hi bob"))
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &bob.crypto.curve_key(),
+                &Content::text("hi bob"),
+            )
             .unwrap();
         let got = bob.crypto.decrypt(&c1).unwrap();
         assert_eq!(
@@ -423,6 +475,7 @@ mod tests {
             .encrypt(
                 &bob.identity,
                 &alice.identity.id,
+                &alice.crypto.curve_key(),
                 &Content::text("hi alice"),
             )
             .unwrap();
@@ -436,6 +489,7 @@ mod tests {
                 .encrypt(
                     &alice.identity,
                     &bob.identity.id,
+                    &bob.crypto.curve_key(),
                     &Content::text(format!("m{i}")),
                 )
                 .unwrap();
@@ -452,17 +506,32 @@ mod tests {
         connect(&mut alice, &mut bob);
         let c1 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, &Content::text("once"))
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &bob.crypto.curve_key(),
+                &Content::text("once"),
+            )
             .unwrap();
         bob.crypto.decrypt(&c1).unwrap();
         let c2 = bob
             .crypto
-            .encrypt(&bob.identity, &alice.identity.id, &Content::text("ok"))
+            .encrypt(
+                &bob.identity,
+                &alice.identity.id,
+                &alice.crypto.curve_key(),
+                &Content::text("ok"),
+            )
             .unwrap();
         alice.crypto.decrypt(&c2).unwrap();
         let c3 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, &Content::text("twice?"))
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &bob.crypto.curve_key(),
+                &Content::text("twice?"),
+            )
             .unwrap();
         bob.crypto.decrypt(&c3).unwrap();
         assert!(bob.crypto.decrypt(&c3).is_err());
@@ -520,14 +589,24 @@ mod tests {
         connect(&mut alice, &mut bob);
         let c1 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, &Content::text("before"))
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &bob.crypto.curve_key(),
+                &Content::text("before"),
+            )
             .unwrap();
         bob.crypto.decrypt(&c1).unwrap();
         let json = serde_json::to_vec(&bob.crypto.state()).unwrap();
         bob.crypto = Crypto::from_state(serde_json::from_slice(&json).unwrap());
         let c2 = alice
             .crypto
-            .encrypt(&alice.identity, &bob.identity.id, &Content::text("after"))
+            .encrypt(
+                &alice.identity,
+                &bob.identity.id,
+                &bob.crypto.curve_key(),
+                &Content::text("after"),
+            )
             .unwrap();
         assert_eq!(
             bob.crypto.decrypt(&c2).unwrap().content,
@@ -549,6 +628,7 @@ mod tests {
             .encrypt(
                 &alice.identity,
                 &bob.identity.id,
+                &bob.crypto.curve_key(),
                 &Content::text("via fallback"),
             )
             .unwrap();
@@ -556,5 +636,30 @@ mod tests {
             bob.crypto.decrypt(&c).unwrap().content,
             Content::text("via fallback")
         );
+    }
+
+    #[test]
+    fn each_device_has_its_own_session() {
+        let mut alice = side();
+        let mut laptop = side();
+        let mut phone = another_device(&laptop);
+        connect(&mut alice, &mut laptop);
+        connect(&mut alice, &mut phone);
+        let bob = laptop.identity.id;
+        assert_eq!(alice.crypto.devices(&bob).len(), 2);
+        for device in [&mut laptop, &mut phone] {
+            let curve = device.crypto.curve_key();
+            let c = alice
+                .crypto
+                .encrypt(&alice.identity, &bob, &curve, &Content::text("hi"))
+                .unwrap();
+            let got = device.crypto.decrypt(&c).unwrap();
+            assert_eq!(
+                (got.content, got.curve_key),
+                (Content::text("hi"), alice.crypto.curve_key())
+            );
+        }
+        alice.crypto.forget_device(&bob, &phone.crypto.curve_key());
+        assert_eq!(alice.crypto.devices(&bob), vec![laptop.crypto.curve_key()]);
     }
 }

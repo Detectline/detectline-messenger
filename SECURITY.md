@@ -35,6 +35,7 @@ Please don't open a public issue. Email **contact@detectline.ai** with what you 
 | Long-term identity  | Ed25519                                                             | ed25519-dalek    |
 | Identity derivation | HKDF-SHA256 from a 256-bit random account key                       | hkdf, sha2       |
 | Vault encryption    | XChaCha20-Poly1305, random 192-bit nonce                            | chacha20poly1305 |
+| Vault passphrase    | Argon2id (64 MiB, 3 passes), combined with the account key by HKDF  | argon2           |
 | Anonymity network   | Tor, embedded                                                       | arti-client      |
 | Randomness          | Operating system CSPRNG                                             | rand (OsRng)     |
 | Wiping secrets      | Zeroize on drop                                                     | zeroize          |

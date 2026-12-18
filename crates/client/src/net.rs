@@ -168,6 +168,7 @@ async fn session(
     cfg: &NetConfig,
     tor: Option<&Tor>,
     identity: &Identity,
+    device: &str,
     outbox: &mut mpsc::Receiver<ClientMsg>,
     events: &mpsc::Sender<NetEvent>,
 ) -> Result<(), NetError> {
@@ -187,10 +188,12 @@ async fn session(
         )));
     }
     let nonce = unb64_array::<32>(&nonce).ok_or_else(|| err("bad challenge"))?;
+    let device_key = unb64_array::<32>(device).ok_or_else(|| err("bad device key"))?;
     let auth = ClientMsg::Auth {
         account_id: identity.id,
         identity_key: identity.identity_key(),
-        signature: identity.sign(&auth_message(&nonce)),
+        device: device.to_string(),
+        signature: identity.sign(&auth_message(&nonce, &device_key)),
     };
     write(&mut ws, &auth).await?;
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, read(&mut ws))
@@ -258,6 +261,7 @@ async fn write<S: AsyncRead + AsyncWrite + Unpin>(
 pub fn spawn(
     cfg: NetConfig,
     identity: Arc<Identity>,
+    device: String,
     mut outbox: mpsc::Receiver<ClientMsg>,
     events: mpsc::Sender<NetEvent>,
 ) -> tokio::task::JoinHandle<()> {
@@ -285,7 +289,7 @@ pub fn spawn(
             }
             let _ = events.send(NetEvent::Connecting).await;
             let started = tokio::time::Instant::now();
-            match session(&cfg, tor.as_ref(), &identity, &mut outbox, &events).await {
+            match session(&cfg, tor.as_ref(), &identity, &device, &mut outbox, &events).await {
                 Ok(()) => return,
                 Err(e) => {
                     if events.send(NetEvent::Offline(e.to_string())).await.is_err() {
