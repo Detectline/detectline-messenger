@@ -44,7 +44,14 @@ pub enum Screen {
     Chat(Box<Chat>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    Passphrase,
+    Decoy,
+}
+
 pub struct Prompt {
+    kind: PromptKind,
     input: Zeroizing<String>,
     first: Option<Zeroizing<String>>,
     error: Option<String>,
@@ -230,7 +237,10 @@ impl Ui {
                             prompt.error = None;
                         }
                         Some(first) if *first == *prompt.input => {
-                            chat.change_passphrase(&first);
+                            match prompt.kind {
+                                PromptKind::Passphrase => chat.change_passphrase(&first),
+                                PromptKind::Decoy => chat.create_decoy(&first),
+                            }
                             self.prompt = None;
                         }
                         Some(_) => {
@@ -255,11 +265,17 @@ impl Ui {
                 KeyCode::Enter => {
                     let text = std::mem::take(&mut self.input);
                     chat.notice = None;
-                    if text.trim() == "/passphrase" {
+                    let kind = match text.trim() {
+                        "/passphrase" => Some(PromptKind::Passphrase),
+                        "/decoy" => Some(PromptKind::Decoy),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
                         if chat.ephemeral() {
                             chat.notice = Some("There's no vault in ephemeral mode.".into());
                         } else {
                             self.prompt = Some(Prompt {
+                                kind,
                                 input: Zeroizing::new(String::new()),
                                 first: None,
                                 error: None,
@@ -683,20 +699,32 @@ fn draw_unlock(f: &mut Frame, input: &str, error: Option<&str>) {
 fn draw_prompt(f: &mut Frame, p: &Prompt) {
     let area = centered(f.area(), 66, 11);
     f.render_widget(Clear, area);
-    let ask = if p.first.is_none() {
-        "New vault passphrase (leave empty to remove it)"
-    } else {
-        "Type it again to confirm"
+    let (title, ask, note) = match (p.kind, p.first.is_none()) {
+        (PromptKind::Passphrase, true) => (
+            " Passphrase ",
+            "New vault passphrase (leave empty to remove it)",
+            "It's needed with your account key on this machine. It can't be recovered.",
+        ),
+        (PromptKind::Decoy, true) => (
+            " Decoy vault ",
+            "Passphrase for the decoy vault",
+            "Must differ from your real one. Replaces any decoy made before.",
+        ),
+        (_, false) => (
+            if p.kind == PromptKind::Decoy {
+                " Decoy vault "
+            } else {
+                " Passphrase "
+            },
+            "Type it again to confirm",
+            "",
+        ),
     };
     let masked = "•".repeat(p.input.chars().count().min(60));
     let mut lines = vec![
         Line::default(),
         Line::from(ask).alignment(Alignment::Center),
-        Line::from(Span::styled(
-            "It's needed with your account key on this machine. It can't be recovered.",
-            Style::new().fg(MUTED),
-        ))
-        .alignment(Alignment::Center),
+        Line::from(Span::styled(note, Style::new().fg(MUTED))).alignment(Alignment::Center),
         Line::default(),
         Line::from(Span::styled(
             if masked.is_empty() {
@@ -716,10 +744,7 @@ fn draw_prompt(f: &mut Frame, p: &Prompt) {
     }
     lines.push(Line::default());
     lines.push(hint("Enter continue · Esc cancel"));
-    f.render_widget(
-        Paragraph::new(lines).block(frame_block(" Passphrase ")),
-        area,
-    );
+    f.render_widget(Paragraph::new(lines).block(frame_block(title)), area);
 }
 
 fn top_bar(chat: &Chat) -> Line<'_> {

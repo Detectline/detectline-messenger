@@ -29,7 +29,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **End-to-end encrypted.** Messages are encrypted on your machine with the Double Ratchet (Olm, via the audited [vodozemac](https://github.com/matrix-org/vodozemac) library). The relay only ever sees ciphertext.
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
-- **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase.
+- **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase. `/decoy` sets up a second, harmless vault that opens with a different passphrase.
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
@@ -127,6 +127,7 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `/id`                      | Show your account ID                                                                  |
 | `/clear`                   | Clear the open conversation from the screen                                           |
 | `/passphrase`              | Set, change or remove the vault passphrase                                            |
+| `/decoy`                   | Create a decoy vault that opens with a different passphrase                           |
 | `/burn`                    | Delete your vault from this machine and quit                                          |
 | `/quit` or `Ctrl+C`        | Quit                                                                                  |
 
@@ -199,6 +200,13 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 - If you log in and the vault is on this machine, the client asks for the passphrase. Press Enter if you didn't set one. `/passphrase` sets, changes or removes it; you type it twice in a masked prompt.
 - The file always has the same layout: a salt and two equal-sized slots, at least 256 KiB each. Your vault sits in one slot. The other is filled with random bytes, which can't be told apart from an encrypted slot. Even the length of the data inside a slot is hidden.
 - A fresh random nonce is used on every save, and the file is replaced atomically.
+
+### Decoy vault
+
+- `/decoy` asks for a second passphrase and writes a fresh, empty vault into the other slot: a new Olm account, no contacts. Log in with your account key and the decoy passphrase to open it, and add a few ordinary contacts so it looks lived in.
+- If someone forces you to unlock the app, give them the decoy passphrase. Nothing in the file shows that a second vault exists: both slots are always present, the same size, and indistinguishable from random bytes.
+- Each vault only reads its own messages. Messages it can't decrypt aren't acknowledged, so they wait on the relay for the other vault (and expire after 72 hours like anything else).
+- The decoy publishes its own keys when it's open. Someone who starts a new conversation with you during that time reaches the decoy, not your real vault.
 - The file name is a hash of your account ID, so it doesn't reveal who it belongs to.
 - Secrets in memory are wiped (zeroized) when they are no longer needed, and core dumps are turned off on Linux and macOS so keys can't end up in a crash file.
 - On Linux and macOS the vault is readable only by you (`0600`). On Windows it lives in your user profile (`%LOCALAPPDATA%\detectline-messenger`).
@@ -225,6 +233,7 @@ No tool protects everything. Know the limits before you rely on it:
 - **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
 - **Your voice can give you away.** Calls and voice messages hide your network identity. `/voicemask` makes casual recognition much harder, but a pitch shift can be partly undone by someone who knows what they're doing, and your accent, words and way of speaking stay the same. If your voice must not be recognized, type instead.
 - **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
+- **A decoy isn't magic.** Someone who copies your vault file before and after you use it can see which slot changed. Your contacts' clients also know who you really talk to, and the relay can see that messages arrive for you that the open vault never picks up.
 - **Not independently audited.** vodozemac has been audited; this application has not.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.

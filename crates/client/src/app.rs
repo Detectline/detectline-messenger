@@ -211,6 +211,22 @@ impl Chat {
         }
     }
 
+    pub fn create_decoy(&mut self, passphrase: &str) {
+        let Some(vault) = &self.vault else {
+            self.notice = Some("There's no vault in ephemeral mode.".into());
+            return;
+        };
+        let decoy = VaultData {
+            crypto: Crypto::new().state(),
+            contacts: Vec::new(),
+            settings: Settings::default(),
+        };
+        self.notice = Some(match vault.create_decoy(&self.identity, passphrase, &decoy) {
+            Ok(()) => "Decoy vault created. Log in with your account key and the decoy passphrase to open it, and add some ordinary contacts there.".into(),
+            Err(e) => format!("Couldn't create the decoy: {e}"),
+        });
+    }
+
     pub fn change_passphrase(&mut self, passphrase: &str) {
         let data = self.vault_data();
         let Some(vault) = &mut self.vault else {
@@ -326,10 +342,13 @@ impl Chat {
     fn on_server(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Deliver { id, ciphertext } => {
-                self.outbox.push(ClientMsg::Ack { ids: vec![id] });
+                if self.receive(&ciphertext) {
+                    self.outbox.push(ClientMsg::Ack { ids: vec![id] });
+                }
+            }
+            ServerMsg::Live { ciphertext } => {
                 self.receive(&ciphertext);
             }
-            ServerMsg::Live { ciphertext } => self.receive(&ciphertext),
             ServerMsg::Bundle { account_id, bundle } => self.on_bundle(account_id, bundle),
             ServerMsg::Accepted { reference } => self.mark(reference, LineKind::Sent),
             ServerMsg::Error { code, reference } => {
@@ -373,7 +392,9 @@ impl Chat {
         }
     }
 
-    fn receive(&mut self, ciphertext: &str) {
+    /// Returns false for a message no session here can open. It stays on the relay, since it
+    /// may belong to this account's other vault, and expires there if nobody picks it up.
+    fn receive(&mut self, ciphertext: &str) -> bool {
         match self.crypto.decrypt(ciphertext) {
             Ok(incoming) => {
                 let index = self.add_contact(incoming.from, "New contact".into());
@@ -396,30 +417,30 @@ impl Chat {
                     Content::CallOffer { call, key, sent_at } => {
                         self.on_call_offer(from, &call, &key, sent_at);
                         self.save();
-                        return;
+                        return true;
                     }
                     Content::CallAnswer { call } => {
                         self.on_call_answer(from, &call);
                         self.save();
-                        return;
+                        return true;
                     }
                     Content::CallEnd { call } => {
                         self.on_call_end(from, &call);
                         self.save();
-                        return;
+                        return true;
                     }
                     Content::Timer { secs } => {
                         let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
                         self.contacts[index].timer = secs;
                         self.system(from, format!("{name} {}", timer_sentence(secs)));
                         self.save();
-                        return;
+                        return true;
                     }
                     Content::Typing => {
                         self.typing_until
                             .insert(from, Instant::now() + TYPING_SHOWN);
                         self.save();
-                        return;
+                        return true;
                     }
                     Content::Read { ids } => {
                         for line in self.lines.get_mut(&from).into_iter().flatten() {
@@ -430,7 +451,7 @@ impl Chat {
                             }
                         }
                         self.save();
-                        return;
+                        return true;
                     }
                     Content::Text { body, expires, id } => {
                         msg_id = id;
@@ -472,11 +493,17 @@ impl Chat {
                     *self.unread.entry(from).or_default() += 1;
                 }
                 self.save();
+                true
             }
             Err(CryptoError::Impostor) => {
                 self.notice = Some("Dropped a message whose sender didn't match its keys.".into());
+                true
             }
-            Err(_) => self.notice = Some("A message couldn't be decrypted and was dropped.".into()),
+            Err(CryptoError::Undecryptable) => false,
+            Err(_) => {
+                self.notice = Some("A malformed message was dropped.".into());
+                true
+            }
         }
     }
 
@@ -1046,7 +1073,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
@@ -1236,5 +1263,31 @@ mod tests {
         assert!(Chat::open(identity.clone(), vault()).is_err());
         let c = Chat::unlock(identity.clone(), vault(), "hunter2").unwrap();
         assert_eq!(c.contacts[0].name, "bob");
+    }
+
+    #[test]
+    fn decoy_vault_from_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Arc::new(AccountKey::generate().identity());
+        let vault = || Some(Vault::new(dir.path(), &identity));
+        let mut c = Chat::open(identity.clone(), vault()).unwrap();
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} source"));
+        c.create_decoy("innocent");
+        drop(c);
+        let decoy = Chat::unlock(identity.clone(), vault(), "innocent").unwrap();
+        assert!(decoy.contacts.is_empty());
+        let real = Chat::open(identity.clone(), vault()).unwrap();
+        assert_eq!(real.contacts[0].name, "source");
+    }
+
+    #[test]
+    fn unreadable_messages_stay_on_the_relay() {
+        let mut c = chat();
+        c.on_net(NetEvent::Message(ServerMsg::Deliver {
+            id: 1,
+            ciphertext: "0:AAAA".into(),
+        }));
+        assert!(c.outbox.iter().any(|m| matches!(m, ClientMsg::Ack { .. })));
     }
 }
