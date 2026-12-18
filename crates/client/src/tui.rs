@@ -4,6 +4,7 @@ use crate::account::AccountKey;
 use crate::app::{CallState, Chat, LineKind, Status, MAX_MESSAGE_CHARS};
 use crate::voice::audio::Recorder;
 use crate::voice::codec::{encode_clip, MAX_CLIP_MS};
+use crate::voice::mask::{Mask, VoiceMask};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -72,7 +73,8 @@ impl Ui {
                 Err(e) => chat.notice = Some(format!("Can't record: {e}")),
             },
             Some((recorder, _)) => {
-                let samples = recorder.stop();
+                let mut samples = recorder.stop();
+                Mask::new(chat.voice_mask).process(&mut samples);
                 match encode_clip(&samples) {
                     Ok((clip, millis)) if millis >= 200 => chat.submit_voice(clip, millis),
                     Ok(_) => chat.notice = Some("Too short to send.".into()),
@@ -591,6 +593,12 @@ fn top_bar(chat: &Chat) -> Line<'_> {
             Some(format!("  ☎ in call {}:{:02}{mute}", secs / 60, secs % 60))
         }
     };
+    if chat.voice_mask != VoiceMask::Off {
+        spans.push(Span::styled(
+            format!("  mask: {}", chat.voice_mask.name()),
+            Style::new().fg(ACCENT),
+        ));
+    }
     if let Some(call) = call {
         spans.push(Span::styled(
             call,

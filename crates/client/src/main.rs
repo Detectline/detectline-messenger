@@ -196,6 +196,10 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
             if let Some((_, e)) = &engine {
                 e.muted
                     .store(chat.muted, std::sync::atomic::Ordering::Relaxed);
+                e.mask.store(
+                    chat.voice_mask.to_u8(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 for data in chat.media_in.drain(..) {
                     e.receive(data);
                 }

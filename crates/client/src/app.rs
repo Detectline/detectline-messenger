@@ -7,6 +7,7 @@ use crate::safety::safety_number;
 use crate::vault::{Contact, Vault, VaultData};
 use crate::voice::call::MediaKey;
 use crate::voice::codec::MAX_CLIP_MS;
+use crate::voice::mask::VoiceMask;
 use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
 use std::collections::{HashMap, HashSet};
@@ -113,6 +114,7 @@ pub struct Chat {
     pub play_requests: Vec<Arc<Vec<u8>>>,
     pub call: CallState,
     pub muted: bool,
+    pub voice_mask: VoiceMask,
     pub media_in: Vec<String>,
     awaiting_bundle: HashSet<AccountId>,
     in_flight: HashMap<u64, AccountId>,
@@ -145,6 +147,7 @@ impl Chat {
             play_requests: Vec::new(),
             call: CallState::Idle,
             muted: false,
+            voice_mask: VoiceMask::Off,
             media_in: Vec::new(),
             awaiting_bundle: HashSet::new(),
             in_flight: HashMap::new(),
@@ -521,6 +524,7 @@ impl Chat {
             "call" => self.cmd_call(),
             "answer" => self.cmd_answer(),
             "hangup" => self.hang_up("Call ended."),
+            "voicemask" | "mask" => self.cmd_voice_mask(rest),
             "mute" => {
                 self.muted = !self.muted;
                 self.notice = Some(
@@ -786,6 +790,29 @@ impl Chat {
         }
     }
 
+    fn cmd_voice_mask(&mut self, rest: &str) {
+        let names: Vec<&str> = VoiceMask::ALL.iter().map(|m| m.name()).collect();
+        match VoiceMask::parse(rest.trim()) {
+            Some(mask) => {
+                self.voice_mask = mask;
+                self.notice = Some(match mask {
+                    VoiceMask::Off => "Voice mask off: your real voice is sent.".into(),
+                    m => format!(
+                        "Voice mask: {}. Applied to voice messages and calls.",
+                        m.name()
+                    ),
+                });
+            }
+            None => {
+                self.notice = Some(format!(
+                    "Voice mask is {}. Use /voicemask {}.",
+                    self.voice_mask.name(),
+                    names.join("|")
+                ))
+            }
+        }
+    }
+
     fn cmd_play(&mut self) {
         let id = self.current().map(|c| c.id);
         let clip = id.and_then(|id| self.lines.get(&id)).and_then(|l| {
@@ -816,7 +843,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /call · /answer · /hangup · /mute · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
 
 #[cfg(test)]
 mod tests {
@@ -875,5 +902,17 @@ mod tests {
             lines.iter().filter(|l| l.kind == LineKind::Failed).count(),
             2
         );
+    }
+
+    #[test]
+    fn voice_mask_command() {
+        let mut c = chat();
+        c.submit("/voicemask deep");
+        assert_eq!(c.voice_mask, VoiceMask::Deep);
+        c.submit("/voicemask nonsense");
+        assert_eq!(c.voice_mask, VoiceMask::Deep);
+        assert!(c.notice.as_deref().unwrap().contains("off|deep|high|robot"));
+        c.submit("/voicemask off");
+        assert_eq!(c.voice_mask, VoiceMask::Off);
     }
 }

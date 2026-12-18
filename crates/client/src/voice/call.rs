@@ -2,6 +2,7 @@
 
 use super::audio::{Capture, Playback};
 use super::codec::{VoiceDecoder, VoiceEncoder, FRAME};
+use super::mask::{Mask, VoiceMask};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use dlm_proto::encoding::{b64, unb64};
@@ -9,7 +10,7 @@ use dlm_proto::{AccountId, ClientMsg};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -157,6 +158,7 @@ impl Jitter {
 pub struct CallEngine {
     stop: Arc<AtomicBool>,
     pub muted: Arc<AtomicBool>,
+    pub mask: Arc<AtomicU8>,
     incoming: mpsc::Sender<String>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -170,13 +172,15 @@ impl CallEngine {
         let key = Arc::new(key);
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
+        let mask = Arc::new(AtomicU8::new(VoiceMask::Off.to_u8()));
         let (mic_tx, mic_rx) = mpsc::channel::<Vec<f32>>();
         let capture = Capture::start(mic_tx)?;
         let playback = Playback::start()?;
         let (in_tx, in_rx) = mpsc::channel::<String>();
 
         let send = {
-            let (key, stop, muted) = (key.clone(), stop.clone(), muted.clone());
+            let (key, stop, muted, mask_setting) =
+                (key.clone(), stop.clone(), muted.clone(), mask.clone());
             std::thread::spawn(move || {
                 let _capture = capture;
                 let Ok(mut enc) = VoiceEncoder::new() else {
@@ -185,6 +189,7 @@ impl CallEngine {
                 let mut buffer: Vec<f32> = Vec::new();
                 let mut frames = Vec::with_capacity(FRAMES_PER_PACKET);
                 let mut seq = 0u32;
+                let mut masker = Mask::new(VoiceMask::Off);
                 while !stop.load(Ordering::Relaxed) {
                     let Ok(chunk) = mic_rx.recv_timeout(Duration::from_millis(100)) else {
                         continue;
@@ -192,6 +197,11 @@ impl CallEngine {
                     buffer.extend(chunk);
                     while buffer.len() >= FRAME {
                         let mut frame: Vec<f32> = buffer.drain(..FRAME).collect();
+                        let wanted = VoiceMask::from_u8(mask_setting.load(Ordering::Relaxed));
+                        if masker.mask() != wanted {
+                            masker = Mask::new(wanted);
+                        }
+                        masker.process(&mut frame);
                         if muted.load(Ordering::Relaxed) {
                             frame.fill(0.0);
                         }
@@ -251,6 +261,7 @@ impl CallEngine {
         Ok(Self {
             stop,
             muted,
+            mask,
             incoming: in_tx,
             threads: vec![send, recv],
         })
