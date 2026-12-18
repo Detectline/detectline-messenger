@@ -31,6 +31,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
+- **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
@@ -114,6 +115,8 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `/play`                    | Play the last voice message in the conversation                                       |
 | `/call` / `/answer`        | Call the open contact / answer an incoming call                                       |
 | `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w` |
+| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                          |
+| `/typing on\|off`          | Send typing indicators                                                                |
 | `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                     |
 | `/hangup` / `/mute`        | End or decline a call / mute your microphone                                          |
 | `/add <account ID> [name]` | Add a contact                                                                         |
@@ -168,6 +171,12 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 - Messages are never written to disk in the first place, so this is about the screen: a message disappears from both conversations while the app is running.
 - Your contact's client honors the timer, but nothing stops a modified client, a screenshot or a camera from keeping a copy.
 
+### Receipts and typing
+
+- A read receipt is an ordinary end-to-end encrypted message listing the IDs of messages you've seen. Your client sends one when a message arrives in the open conversation or when you open a conversation with unread messages. A ✓✓ next to your message means it was read.
+- Typing indicators are encrypted too, but they are sent as live messages: the relay passes them on only if the recipient is connected and never stores them. At most one is sent every four seconds, and only to someone you've heard from in the last two minutes.
+- `/receipts off` and `/typing off` stop your client from sending them. The setting is kept in your vault.
+
 ### Voice masking
 
 - The mask runs on your machine, on the raw audio, before it's encoded and encrypted. Nobody else ever receives your real voice.
@@ -177,7 +186,7 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 ### The relay
 
 - Holds key bundles and mailboxes in memory only. Restarting it erases everything.
-- Forwards call audio only to connected accounts and never stores it.
+- Forwards call audio and typing indicators only to connected accounts and never stores them.
 - Delivers a message immediately if the recipient is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per account) and deletes it as soon as it's delivered.
 - Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
 - Limits connection, message and key-fetch rates per connection.

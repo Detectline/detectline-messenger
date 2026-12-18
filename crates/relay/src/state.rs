@@ -173,6 +173,18 @@ impl Relay {
         }
     }
 
+    /// Forwards an encrypted message if the recipient is online. Never stored.
+    pub fn live(&self, to: AccountId, ciphertext: String) -> bool {
+        let inner = self.lock();
+        match inner.online.get(&to) {
+            Some(online) => online
+                .tx
+                .try_send(Outgoing::Msg(ServerMsg::Live { ciphertext }))
+                .is_ok(),
+            None => false,
+        }
+    }
+
     pub fn ack(&self, account: AccountId, ids: &[u64]) {
         let mut inner = self.lock();
         if let Some(queue) = inner.mailboxes.get_mut(&account) {

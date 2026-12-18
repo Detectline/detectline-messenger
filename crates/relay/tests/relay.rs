@@ -371,3 +371,32 @@ async fn streams_reach_online_accounts_and_are_never_stored() {
         }
     ));
 }
+
+#[tokio::test]
+async fn live_messages_reach_online_accounts_and_are_never_stored() {
+    let url = start().await;
+    let mut alice = login(&url, SigningKey::generate(&mut OsRng)).await;
+    let bob_key = SigningKey::generate(&mut OsRng);
+    let bob_id = AccountId::from_identity_key(bob_key.verifying_key().as_bytes());
+    send(
+        &mut alice.ws,
+        &ClientMsg::Live {
+            to: bob_id,
+            ciphertext: "lost".into(),
+        },
+    )
+    .await;
+    let mut bob = login(&url, bob_key).await;
+    send(
+        &mut alice.ws,
+        &ClientMsg::Live {
+            to: bob_id,
+            ciphertext: "typing".into(),
+        },
+    )
+    .await;
+    let ServerMsg::Live { ciphertext } = recv(&mut bob.ws).await else {
+        panic!("expected a live message")
+    };
+    assert_eq!(ciphertext, "typing");
+}

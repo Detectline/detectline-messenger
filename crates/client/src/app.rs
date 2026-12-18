@@ -4,7 +4,7 @@ use crate::account::Identity;
 use crate::crypto::{Content, Crypto, CryptoError};
 use crate::net::NetEvent;
 use crate::safety::safety_number;
-use crate::vault::{Contact, Vault, VaultData};
+use crate::vault::{Contact, Settings, Vault, VaultData};
 use crate::voice::call::MediaKey;
 use crate::voice::codec::MAX_CLIP_MS;
 use crate::voice::mask::VoiceMask;
@@ -23,6 +23,7 @@ pub enum LineKind {
     Pending,
     Sent,
     Failed,
+    Read,
     Received,
     System,
 }
@@ -40,6 +41,7 @@ pub struct Line {
     pub time: String,
     pub voice: Option<Voice>,
     pub expires_at: Option<Instant>,
+    pub msg_id: Option<u64>,
     reference: Option<u64>,
 }
 
@@ -56,6 +58,10 @@ pub enum Status {
     Offline(String),
     Replaced,
 }
+
+const TYPING_EVERY: Duration = Duration::from_secs(4);
+const TYPING_SHOWN: Duration = Duration::from_secs(6);
+const TYPING_IF_HEARD_WITHIN: Duration = Duration::from_secs(120);
 
 pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
 const OFFER_MAX_AGE_SECS: u64 = 60;
@@ -117,6 +123,11 @@ pub struct Chat {
     pub muted: bool,
     pub voice_mask: VoiceMask,
     pub media_in: Vec<String>,
+    pub settings: Settings,
+    typing_until: HashMap<AccountId, Instant>,
+    typing_sent: HashMap<AccountId, Instant>,
+    heard: HashMap<AccountId, Instant>,
+    unreceipted: HashMap<AccountId, Vec<u64>>,
     awaiting_bundle: HashSet<AccountId>,
     in_flight: HashMap<u64, AccountId>,
     next_ref: u64,
@@ -128,10 +139,15 @@ fn now() -> String {
 
 impl Chat {
     pub fn open(identity: Arc<Identity>, vault: Option<Vault>) -> anyhow::Result<Self> {
-        let (crypto, contacts) = match vault.as_ref().map(|v| v.load(&identity)).transpose()? {
-            Some(Some(data)) => (Crypto::from_state(data.crypto), data.contacts),
-            _ => (Crypto::new(), Vec::new()),
-        };
+        let (crypto, contacts, settings) =
+            match vault.as_ref().map(|v| v.load(&identity)).transpose()? {
+                Some(Some(data)) => (
+                    Crypto::from_state(data.crypto),
+                    data.contacts,
+                    data.settings,
+                ),
+                _ => (Crypto::new(), Vec::new(), Settings::default()),
+            };
         Ok(Self {
             identity,
             crypto,
@@ -150,6 +166,11 @@ impl Chat {
             muted: false,
             voice_mask: VoiceMask::Off,
             media_in: Vec::new(),
+            settings,
+            typing_until: HashMap::new(),
+            typing_sent: HashMap::new(),
+            heard: HashMap::new(),
+            unreceipted: HashMap::new(),
             awaiting_bundle: HashSet::new(),
             in_flight: HashMap::new(),
             next_ref: 1,
@@ -169,6 +190,7 @@ impl Chat {
         let data = VaultData {
             crypto: self.crypto.state(),
             contacts: self.contacts.clone(),
+            settings: self.settings,
         };
         if let Err(e) = vault.save(&self.identity, &data) {
             self.notice = Some(format!("Couldn't save the vault: {e}"));
@@ -182,6 +204,7 @@ impl Chat {
             time: now(),
             voice: None,
             expires_at: None,
+            msg_id: None,
             reference: None,
         });
     }
@@ -198,6 +221,7 @@ impl Chat {
             self.selected = index;
             let id = self.contacts[index].id;
             self.unread.remove(&id);
+            self.send_receipts(id);
         }
     }
 
@@ -271,6 +295,7 @@ impl Chat {
                 self.outbox.push(ClientMsg::Ack { ids: vec![id] });
                 self.receive(&ciphertext);
             }
+            ServerMsg::Live { ciphertext } => self.receive(&ciphertext),
             ServerMsg::Bundle { account_id, bundle } => self.on_bundle(account_id, bundle),
             ServerMsg::Accepted { reference } => self.mark(reference, LineKind::Sent),
             ServerMsg::Error { code, reference } => {
@@ -307,7 +332,9 @@ impl Chat {
         };
         let lines = self.lines.get_mut(&contact).into_iter().flatten();
         if let Some(line) = lines.rev().find(|l| l.reference == Some(reference)) {
-            line.kind = kind;
+            if line.kind != LineKind::Read {
+                line.kind = kind;
+            }
             line.reference = None;
         }
     }
@@ -328,7 +355,9 @@ impl Chat {
                     self.system(incoming.from, format!("{name} logged in on a new device. Its keys are signed by their account."));
                 }
                 let from = incoming.from;
+                self.heard.insert(from, Instant::now());
                 let mut voice = None;
+                let mut msg_id = None;
                 let (text, expires) = match incoming.content {
                     Content::CallOffer { call, key, sent_at } => {
                         self.on_call_offer(from, &call, &key, sent_at);
@@ -352,17 +381,39 @@ impl Chat {
                         self.save();
                         return;
                     }
-                    Content::Text { body, expires } => (body, expires),
+                    Content::Typing => {
+                        self.typing_until
+                            .insert(from, Instant::now() + TYPING_SHOWN);
+                        self.save();
+                        return;
+                    }
+                    Content::Read { ids } => {
+                        for line in self.lines.get_mut(&from).into_iter().flatten() {
+                            if matches!(line.kind, LineKind::Sent | LineKind::Pending)
+                                && line.msg_id.is_some_and(|m| ids.contains(&m))
+                            {
+                                line.kind = LineKind::Read;
+                            }
+                        }
+                        self.save();
+                        return;
+                    }
+                    Content::Text { body, expires, id } => {
+                        msg_id = id;
+                        (body, expires)
+                    }
                     Content::Voice {
                         clip,
                         millis,
                         expires,
+                        id,
                     } => match unb64(&clip) {
                         Some(clip) if millis <= MAX_CLIP_MS + 1000 => {
                             voice = Some(Voice {
                                 clip: Arc::new(clip),
                                 millis,
                             });
+                            msg_id = id;
                             (voice_label(millis), expires)
                         }
                         _ => ("an unreadable voice message".into(), expires),
@@ -374,10 +425,17 @@ impl Chat {
                     time: now(),
                     voice,
                     expires_at: expiry(expires),
+                    msg_id: None,
                     reference: None,
                 });
-                if self.current().map(|c| c.id) != Some(incoming.from) {
-                    *self.unread.entry(incoming.from).or_default() += 1;
+                self.typing_until.remove(&from);
+                if let Some(m) = msg_id {
+                    self.unreceipted.entry(from).or_default().push(m);
+                }
+                if self.current().map(|c| c.id) == Some(from) {
+                    self.send_receipts(from);
+                } else {
+                    *self.unread.entry(from).or_default() += 1;
                 }
                 self.save();
             }
@@ -439,11 +497,51 @@ impl Chat {
     }
 
     fn send_text(&mut self, to: AccountId, text: String) {
+        let id = rand::random();
         let content = Content::Text {
             body: text.clone(),
             expires: self.timer_of(&to),
+            id: Some(id),
         };
-        self.send_content(to, content, text, None);
+        self.send_content(to, content, text, None, id);
+    }
+
+    fn send_receipts(&mut self, from: AccountId) {
+        let ids = self.unreceipted.remove(&from).unwrap_or_default();
+        if !ids.is_empty() && self.settings.receipts && self.crypto.has_session(&from) {
+            self.send_signal(from, Content::Read { ids });
+        }
+    }
+
+    /// Called on every keystroke in the message box. Sends at most one indicator every few
+    /// seconds, and only to someone heard from recently, so it is almost never dropped.
+    pub fn typing(&mut self) {
+        let Some(to) = self.current().map(|c| c.id) else {
+            return;
+        };
+        let now = Instant::now();
+        let recent = self
+            .heard
+            .get(&to)
+            .is_some_and(|t| now.duration_since(*t) < TYPING_IF_HEARD_WITHIN);
+        let due = self
+            .typing_sent
+            .get(&to)
+            .is_none_or(|t| now.duration_since(*t) >= TYPING_EVERY);
+        if !self.settings.typing || !recent || !due || !self.crypto.has_session(&to) {
+            return;
+        }
+        self.typing_sent.insert(to, now);
+        if let Ok(ciphertext) = self.crypto.encrypt(&self.identity, &to, &Content::Typing) {
+            self.outbox.push(ClientMsg::Live { to, ciphertext });
+            self.save();
+        }
+    }
+
+    pub fn is_typing(&self, id: &AccountId) -> bool {
+        self.typing_until
+            .get(id)
+            .is_some_and(|t| *t > Instant::now())
     }
 
     fn timer_of(&self, id: &AccountId) -> Option<u32> {
@@ -455,16 +553,18 @@ impl Chat {
             self.notice = Some("Open a conversation before recording.".into());
             return;
         };
+        let id = rand::random();
         let content = Content::Voice {
             clip: b64(&clip),
             millis,
             expires: self.timer_of(&to),
+            id: Some(id),
         };
         let voice = Voice {
             clip: Arc::new(clip),
             millis,
         };
-        self.send_content(to, content, voice_label(millis), Some(voice));
+        self.send_content(to, content, voice_label(millis), Some(voice), id);
     }
 
     fn send_content(
@@ -473,6 +573,7 @@ impl Chat {
         content: Content,
         text: String,
         voice: Option<Voice>,
+        msg_id: u64,
     ) {
         let reference = self.next_ref;
         self.next_ref += 1;
@@ -483,6 +584,7 @@ impl Chat {
             time: now(),
             voice,
             expires_at,
+            msg_id: Some(msg_id),
             reference: Some(reference),
         });
         if self.crypto.has_session(&to) {
@@ -553,6 +655,8 @@ impl Chat {
             "hangup" => self.hang_up("Call ended."),
             "voicemask" | "mask" => self.cmd_voice_mask(rest),
             "timer" => self.cmd_timer(rest),
+            "receipts" => self.cmd_toggle(rest, true),
+            "typing" => self.cmd_toggle(rest, false),
             "mute" => {
                 self.muted = !self.muted;
                 self.notice = Some(
@@ -807,6 +911,23 @@ impl Chat {
         }
     }
 
+    fn cmd_toggle(&mut self, rest: &str, receipts: bool) {
+        let (label, value) = if receipts {
+            ("Read receipts", &mut self.settings.receipts)
+        } else {
+            ("Typing indicators", &mut self.settings.typing)
+        };
+        match rest.trim() {
+            "on" => *value = true,
+            "off" => *value = false,
+            _ => {}
+        }
+        let state = if *value { "on" } else { "off" };
+        let command = if receipts { "receipts" } else { "typing" };
+        self.notice = Some(format!("{label} are {state}. /{command} on|off"));
+        self.save();
+    }
+
     fn cmd_timer(&mut self, rest: &str) {
         let Some(peer) = self.current().map(|c| c.id) else {
             self.notice = Some("Open a conversation first.".into());
@@ -891,7 +1012,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
@@ -1034,10 +1155,13 @@ mod tests {
         assert!(line.expires_at.is_some());
         let pending: Vec<_> = c.pending[&other].iter().map(|(_, m)| m.clone()).collect();
         assert!(pending.contains(&Content::Timer { secs: Some(300) }));
-        assert!(pending.contains(&Content::Text {
-            body: "secret".into(),
-            expires: Some(300)
-        }));
+        assert!(pending.iter().any(|m| matches!(
+            m,
+            Content::Text {
+                expires: Some(300),
+                ..
+            }
+        )));
         for l in c.lines.get_mut(&other).unwrap() {
             if l.expires_at.is_some() {
                 l.expires_at = Some(Instant::now() - Duration::from_secs(1));
@@ -1047,5 +1171,20 @@ mod tests {
         assert!(c.lines[&other].iter().all(|l| l.text != "secret"));
         c.submit("/timer off");
         assert_eq!(c.contacts[0].timer, None);
+    }
+
+    #[test]
+    fn receipts_and_typing_can_be_turned_off() {
+        let mut c = chat();
+        assert!(c.settings.receipts && c.settings.typing);
+        c.submit("/receipts off");
+        c.submit("/typing off");
+        assert!(!c.settings.receipts && !c.settings.typing);
+        c.submit("/receipts on");
+        assert!(c.settings.receipts);
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} bob"));
+        c.typing();
+        assert!(!c.outbox.iter().any(|m| matches!(m, ClientMsg::Live { .. })));
     }
 }
