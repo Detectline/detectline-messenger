@@ -101,7 +101,6 @@ async fn login_needs_a_valid_signature() {
     let url = start().await;
     let (mut c, nonce) = connect(&url, SigningKey::generate(&mut OsRng)).await;
     let other = SigningKey::generate(&mut OsRng);
-    // Signed by another key: the identity key doesn't match the signature
     let auth = ClientMsg::Auth {
         account_id: c.id,
         identity_key: b64(c.key.verifying_key().as_bytes()),
@@ -145,7 +144,6 @@ async fn bundles_are_verified_and_keys_claimed_once() {
     let mut alice = login(&url, SigningKey::generate(&mut OsRng)).await;
     let mut bob = login(&url, SigningKey::generate(&mut OsRng)).await;
 
-    // A bundle for someone else's account is refused
     let mut forged = bundle_for(&bob, 1);
     forged.identity_key = b64(alice.key.verifying_key().as_bytes());
     send(&mut bob.ws, &ClientMsg::PublishBundle { bundle: forged }).await;
@@ -187,7 +185,6 @@ async fn bundles_are_verified_and_keys_claimed_once() {
     };
     assert!(b.one_time_keys.is_empty());
     assert_eq!(b.fallback_key.unwrap().id, "fb");
-    // Bob is told he's running low
     loop {
         if let ServerMsg::KeysLow { .. } = recv(&mut bob.ws).await {
             break;
@@ -216,7 +213,6 @@ async fn offline_messages_wait_until_acknowledged() {
         ServerMsg::Accepted { reference: 7 }
     ));
 
-    // Delivered on login, and again on the next login until acknowledged
     let mut bob = login(&url, bob_key.clone()).await;
     let ServerMsg::Deliver { id, ciphertext } = recv(&mut bob.ws).await else {
         panic!()

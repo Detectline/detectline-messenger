@@ -136,7 +136,6 @@ impl Crypto {
         self.sessions.remove(contact);
     }
 
-    /// Generates fresh one-time keys and returns a signed bundle carrying them.
     pub fn bundle(&mut self, identity: &Identity) -> Bundle {
         self.account.generate_one_time_keys(ONE_TIME_KEYS);
         if self.account.fallback_key().is_empty() {
@@ -177,7 +176,6 @@ impl Crypto {
         }
     }
 
-    /// Opens an outbound session from a contact's fetched bundle.
     pub fn start_session(
         &mut self,
         contact: AccountId,

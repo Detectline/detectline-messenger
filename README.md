@@ -59,7 +59,7 @@ Start the client and create an account:
 3. Add a contact with `/add <account ID> <name>` and start typing.
 4. Next time, choose **Log in** and paste your account key.
 
-Put the relay behind TLS (a reverse proxy such as Caddy or nginx) and connect with `wss://` in production.
+Put the relay behind TLS (a reverse proxy such as Caddy or nginx) and connect with `wss://` in production. The client uses rustls and prefers the post-quantum hybrid key exchange (X25519MLKEM768) when the server supports it.
 
 ### Over Tor
 
@@ -93,7 +93,7 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `/burn`                      | Delete your vault from this machine and quit                          |
 | `/quit` or `Ctrl+C`          | Quit                                                                  |
 
-**Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. If the number ever changes, the client warns you before you send anything.
+**Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact logs in on a new device, the client tells you.
 
 ## How it works
 
@@ -106,13 +106,13 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ### Accounts
 
-- The **account key** is 32 random bytes from the operating system's secure random generator, shown as 52 base32 characters in groups of four.
+- The **account key** is 32 random bytes from the operating system's secure random generator, shown as 56 base32 characters in groups of four. The last characters are a checksum, so a typo is caught before you log in.
 - Your long-term **Ed25519 identity key** is derived from the account key with HKDF-SHA256. The same account key always gives the same identity, so you can log in from any machine.
 - Your **account ID** is the first 80 bits of the SHA-256 hash of your identity public key, as 16 base32 characters. It is safe to share; it reveals nothing about the key.
 
 ### Logging in
 
-The relay sends a random 32-byte challenge. The client signs it, together with a domain separation label and the relay's address, with the identity key. The relay checks the signature against the public key, and that the public key hashes to the claimed account ID. No password or key ever crosses the network.
+The relay sends a random 32-byte challenge. The client signs it, with a domain separation label, using the identity key. The relay checks the signature against the public key, and that the public key hashes to the claimed account ID. No password or key ever crosses the network.
 
 ### Sessions and messages
 
@@ -133,7 +133,8 @@ The relay sends a random 32-byte challenge. The client signs it, together with a
 - Stores your Olm account, sessions and contacts. Never your messages.
 - Encrypted with XChaCha20-Poly1305 using a key derived from your account key with HKDF-SHA256. A fresh random nonce is used on every save, and the file is replaced atomically.
 - The file name is a hash of your account ID, so it doesn't reveal who it belongs to.
-- Secrets in memory are wiped (zeroized) when they are no longer needed.
+- Secrets in memory are wiped (zeroized) when they are no longer needed, and core dumps are turned off on Linux and macOS so keys can't end up in a crash file.
+- On Linux and macOS the vault is readable only by you (`0600`). On Windows it lives in your user profile (`%LOCALAPPDATA%\detectline-messenger`).
 
 ## Project layout
 
@@ -153,7 +154,7 @@ No tool protects everything. Know the limits before you rely on it:
 - **Timing can link people.** The relay sees a message arrive from one connection and leave to another. Envelopes carry no sender, but an operator watching both ends at the same moment could correlate them.
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
-- **One device per account.** Logging in on a second machine replaces the first machine's keys.
+- **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
 - **Not independently audited.** vodozemac has been audited; this application has not.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.

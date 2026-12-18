@@ -52,6 +52,7 @@ fn restore() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    dlm::harden::disable_core_dumps();
     let args = Args::parse();
     let cfg = NetConfig {
         relay: args.relay.clone(),

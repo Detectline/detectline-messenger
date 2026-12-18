@@ -142,7 +142,6 @@ async fn offline_message_arrives_after_restart_with_vault() {
     let bob_identity = Arc::new(bob_key.identity());
     let bob_id = bob_identity.id;
 
-    // Bob logs in once so his keys are on the relay, then goes offline.
     let mut bob = Peer::start(
         &url,
         Chat::open(
@@ -168,7 +167,6 @@ async fn offline_message_arrives_after_restart_with_vault() {
     })
     .await;
 
-    // Bob comes back from the vault, with the same account key typed in again.
     let again = Arc::new(AccountKey::parse(&bob_key.display()).unwrap().identity());
     let mut bob = Peer::start(
         &url,

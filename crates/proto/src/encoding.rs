@@ -5,8 +5,6 @@ use base64::Engine;
 use data_encoding::{Encoding, Specification};
 use std::sync::OnceLock;
 
-/// Crockford base32 (no I, L, O or U), used for everything a person reads or types: account IDs
-/// and account keys. Decoding is case-insensitive.
 pub fn crockford() -> &'static Encoding {
     static ENC: OnceLock<Encoding> = OnceLock::new();
     ENC.get_or_init(|| {
@@ -18,14 +16,12 @@ pub fn crockford() -> &'static Encoding {
     })
 }
 
-/// Strips the characters people put in to make codes readable: dashes, spaces and underscores.
 pub fn strip_separators(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '-' | ' ' | '_' | '\t' | '\n' | '\r'))
         .collect()
 }
 
-/// Splits a code into groups of four separated by dashes: `ABCD-EFGH-…`.
 pub fn group4(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     chars
@@ -35,7 +31,6 @@ pub fn group4(s: &str) -> String {
         .join("-")
 }
 
-/// Standard base64 without padding, for keys and ciphertext on the wire.
 pub fn b64(bytes: &[u8]) -> String {
     STANDARD_NO_PAD.encode(bytes)
 }
@@ -44,7 +39,6 @@ pub fn unb64(s: &str) -> Option<Vec<u8>> {
     STANDARD_NO_PAD.decode(s.trim_end_matches('=')).ok()
 }
 
-/// Decodes base64 into exactly `N` bytes.
 pub fn unb64_array<const N: usize>(s: &str) -> Option<[u8; N]> {
     unb64(s)?.try_into().ok()
 }
@@ -62,7 +56,6 @@ mod tests {
             crockford().decode(text.to_lowercase().as_bytes()).unwrap(),
             bytes
         );
-        // O and I/L are read as 0 and 1
         let zero = crockford().encode(&[0u8; 5]);
         assert_eq!(
             crockford()
