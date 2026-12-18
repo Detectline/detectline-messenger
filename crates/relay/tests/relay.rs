@@ -526,3 +526,45 @@ async fn anonymous_connections_can_send_but_not_log_in() {
         }
     ));
 }
+
+#[tokio::test]
+async fn file_chunks_are_stored_and_fetched_anonymously() {
+    let url = start().await;
+    let (mut up, _) = connect(&url, SigningKey::generate(&mut OsRng)).await;
+    let blob = b64(&[7u8; 16]);
+    send(
+        &mut up.ws,
+        &ClientMsg::PutChunk {
+            blob: blob.clone(),
+            index: 0,
+            total: 2,
+            data: b64(b"sealed bytes"),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut up.ws).await,
+        ServerMsg::ChunkStored { index: 0, .. }
+    ));
+    let (mut down, _) = connect(&url, SigningKey::generate(&mut OsRng)).await;
+    send(
+        &mut down.ws,
+        &ClientMsg::GetChunk {
+            blob: blob.clone(),
+            index: 0,
+        },
+    )
+    .await;
+    let ServerMsg::Chunk { data, .. } = recv(&mut down.ws).await else {
+        panic!()
+    };
+    assert_eq!(data, b64(b"sealed bytes"));
+    send(&mut down.ws, &ClientMsg::GetChunk { blob, index: 1 }).await;
+    assert!(matches!(
+        recv(&mut down.ws).await,
+        ServerMsg::ChunkError {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+}

@@ -1,7 +1,7 @@
 //! One client connection: login, then requests until it closes.
 
 use crate::state::{Device, Outgoing, Relay};
-use dlm_proto::encoding::{b64, unb64_array};
+use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::sign::{auth_message, verify_bundle, verify_identity};
 use dlm_proto::{
     decode_frame, encode_frame, AccountId, ClientMsg, ErrorCode, ServerMsg, MAX_CIPHERTEXT,
@@ -25,6 +25,9 @@ const FETCH_COST: f64 = 5.0;
 
 const STREAM_PER_SEC: f64 = 30.0;
 const STREAM_BURST: f64 = 60.0;
+
+const CHUNK_PER_SEC: f64 = 40.0;
+const CHUNK_BURST: f64 = 80.0;
 
 struct RateLimit {
     tokens: f64,
@@ -106,6 +109,7 @@ where
     let mut anonymous = false;
     let mut limit = RateLimit::new(RATE_PER_SEC, RATE_BURST);
     let mut stream_limit = RateLimit::new(STREAM_PER_SEC, STREAM_BURST);
+    let mut chunk_limit = RateLimit::new(CHUNK_PER_SEC, CHUNK_BURST);
     let opened = Instant::now();
 
     loop {
@@ -136,12 +140,23 @@ where
         };
         let allowed = match msg {
             ClientMsg::Stream { .. } => stream_limit.take(1.0),
+            ClientMsg::PutChunk { .. } | ClientMsg::GetChunk { .. } => chunk_limit.take(1.0),
             _ => limit.take(cost),
         };
         if matches!(msg, ClientMsg::Stream { .. }) && !allowed {
             continue;
         }
         if !allowed {
+            if let ClientMsg::PutChunk { blob, index, .. } | ClientMsg::GetChunk { blob, index } =
+                msg
+            {
+                let _ = tx.try_send(Outgoing::Msg(ServerMsg::ChunkError {
+                    blob,
+                    index,
+                    code: ErrorCode::RateLimited,
+                }));
+                continue;
+            }
             let reference = match &msg {
                 ClientMsg::Send { reference, .. } => Some(*reference),
                 _ => None,
@@ -161,6 +176,8 @@ where
                     | ClientMsg::Send { .. }
                     | ClientMsg::Live { .. }
                     | ClientMsg::Stream { .. }
+                    | ClientMsg::PutChunk { .. }
+                    | ClientMsg::GetChunk { .. }
                     | ClientMsg::Ping
             ) || anonymous;
         }
@@ -204,6 +221,39 @@ where
                 }
             }
             (_, ClientMsg::Ping) => Some(ServerMsg::Pong),
+            (
+                _,
+                ClientMsg::PutChunk {
+                    blob,
+                    index,
+                    total,
+                    data,
+                },
+            ) => {
+                let result = match (unb64_array::<16>(&blob), unb64(&data)) {
+                    (Some(id), Some(bytes)) => relay.blobs.put(id, index, total, bytes),
+                    _ => Err(ErrorCode::BadRequest),
+                };
+                Some(match result {
+                    Ok(()) => ServerMsg::ChunkStored { blob, index },
+                    Err(code) => ServerMsg::ChunkError { blob, index, code },
+                })
+            }
+            (_, ClientMsg::GetChunk { blob, index }) => {
+                let found = unb64_array::<16>(&blob).and_then(|id| relay.blobs.get(&id, index));
+                Some(match found {
+                    Some(bytes) => ServerMsg::Chunk {
+                        blob,
+                        index,
+                        data: b64(&bytes),
+                    },
+                    None => ServerMsg::ChunkError {
+                        blob,
+                        index,
+                        code: ErrorCode::NotFound,
+                    },
+                })
+            }
             (Some(_), ClientMsg::Auth { .. }) => Some(ServerMsg::Error {
                 code: ErrorCode::BadRequest,
                 reference: None,

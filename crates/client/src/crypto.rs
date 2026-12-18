@@ -50,6 +50,18 @@ pub enum Content {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
     },
+    File {
+        name: String,
+        size: u64,
+        blob: String,
+        key: String,
+        chunks: u32,
+        sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     Read {
         ids: Vec<u64>,
     },

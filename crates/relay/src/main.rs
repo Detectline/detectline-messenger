@@ -31,6 +31,14 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     mailbox_max: usize,
 
+    /// Memory set aside for encrypted file chunks, in MiB.
+    #[arg(long, default_value_t = 1024)]
+    file_memory_mib: usize,
+
+    /// Hours an uploaded file is kept before it's deleted.
+    #[arg(long, default_value_t = 72)]
+    file_ttl_hours: u64,
+
     /// Print aggregate counts (connections, devices, queued messages) every N minutes. 0 is off.
     #[arg(long, default_value_t = 0)]
     stats_minutes: u64,
@@ -42,6 +50,8 @@ async fn main() -> anyhow::Result<()> {
     let limits = Limits {
         mailbox_ttl: Duration::from_secs(args.mailbox_ttl_hours * 3600),
         mailbox_max: args.mailbox_max,
+        file_memory: args.file_memory_mib * 1024 * 1024,
+        file_ttl: Duration::from_secs(args.file_ttl_hours * 3600),
         ..Limits::default()
     };
     let relay = Arc::new(Relay::new(limits));
@@ -70,7 +80,8 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 tick.tick().await;
                 let (online, accounts, queued) = stats.counts();
-                println!("online {online}, devices {accounts}, queued {queued}");
+                let files = stats.blobs.bytes() / (1024 * 1024);
+                println!("online {online}, devices {accounts}, queued {queued}, files {files} MiB");
             }
         });
     }

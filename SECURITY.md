@@ -36,6 +36,7 @@ Please don't open a public issue. Email **contact@detectline.ai** with what you 
 | Long-term identity  | Ed25519                                                             | ed25519-dalek    |
 | Identity derivation | HKDF-SHA256 from a 256-bit random account key                       | hkdf, sha2       |
 | Vault encryption    | XChaCha20-Poly1305, random 192-bit nonce                            | chacha20poly1305 |
+| Files               | XChaCha20-Poly1305 per 32 KiB chunk, fresh key per file, SHA-256    | chacha20poly1305 |
 | Sealed envelopes    | X25519 (fresh key per envelope), HKDF-SHA256, XChaCha20-Poly1305    | x25519-dalek     |
 | Vault passphrase    | Argon2id (64 MiB, 3 passes), combined with the account key by HKDF  | argon2           |
 | Anonymity network   | Tor, embedded                                                       | arti-client      |

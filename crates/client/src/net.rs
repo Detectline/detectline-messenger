@@ -333,6 +333,8 @@ fn is_anonymous(msg: &ClientMsg) -> bool {
             | ClientMsg::Send { .. }
             | ClientMsg::Live { .. }
             | ClientMsg::Stream { .. }
+            | ClientMsg::PutChunk { .. }
+            | ClientMsg::GetChunk { .. }
     )
 }
 
