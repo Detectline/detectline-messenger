@@ -32,6 +32,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase. `/decoy` sets up a second, harmless vault that opens with a different passphrase.
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
+- **Panic key.** `Ctrl+X` wipes the screen, drops every message and key from memory, disconnects and locks the app in one keystroke.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
@@ -97,6 +98,12 @@ dlm --relay wss://relay.example.org --nym
 
 Host names are resolved through the mixnet too. Traffic leaves the mixnet at a Nym exit gateway, so the relay needs a public address (onion addresses don't work here). Messages take a few seconds longer; live calls work better over Tor.
 
+### Panic key
+
+Press `Ctrl+X` at any time. The client clears the terminal, drops the open account with its messages, keys and anything half-typed or half-recorded, ends any call, closes the connection to the relay and goes back to the start screen. Getting back in takes your account key (and passphrase). Start with `--panic-exit` to make the key quit the program instead.
+
+The vault on disk is left as it is. Use `/burn` to delete it.
+
 ### Leave no trace
 
 ```bash
@@ -107,29 +114,30 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ## Using the client
 
-| Key or command             | What it does                                                                          |
-| -------------------------- | ------------------------------------------------------------------------------------- |
-| `Tab` / `Shift+Tab`        | Next / previous conversation                                                          |
-| `Enter`                    | Send the message                                                                      |
-| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                   |
-| `/play`                    | Play the last voice message in the conversation                                       |
-| `/call` / `/answer`        | Call the open contact / answer an incoming call                                       |
-| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w` |
-| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                          |
-| `/typing on\|off`          | Send typing indicators                                                                |
-| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                     |
-| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                          |
-| `/add <account ID> [name]` | Add a contact                                                                         |
-| `/rename <name>`           | Rename the open contact                                                               |
-| `/remove`                  | Remove the open contact and forget its session                                        |
-| `/verify`                  | Show the safety number to compare with your contact                                   |
-| `/verified`                | Mark the open contact as verified after comparing the safety number                   |
-| `/id`                      | Show your account ID                                                                  |
-| `/clear`                   | Clear the open conversation from the screen                                           |
-| `/passphrase`              | Set, change or remove the vault passphrase                                            |
-| `/decoy`                   | Create a decoy vault that opens with a different passphrase                           |
-| `/burn`                    | Delete your vault from this machine and quit                                          |
-| `/quit` or `Ctrl+C`        | Quit                                                                                  |
+| Key or command             | What it does                                                                             |
+| -------------------------- | ---------------------------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`        | Next / previous conversation                                                             |
+| `Enter`                    | Send the message                                                                         |
+| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                      |
+| `/play`                    | Play the last voice message in the conversation                                          |
+| `/call` / `/answer`        | Call the open contact / answer an incoming call                                          |
+| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w`    |
+| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                             |
+| `/typing on\|off`          | Send typing indicators                                                                   |
+| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                        |
+| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                             |
+| `/add <account ID> [name]` | Add a contact                                                                            |
+| `/rename <name>`           | Rename the open contact                                                                  |
+| `/remove`                  | Remove the open contact and forget its session                                           |
+| `/verify`                  | Show the safety number to compare with your contact                                      |
+| `/verified`                | Mark the open contact as verified after comparing the safety number                      |
+| `/id`                      | Show your account ID                                                                     |
+| `/clear`                   | Clear the open conversation from the screen                                              |
+| `/passphrase`              | Set, change or remove the vault passphrase                                               |
+| `/decoy`                   | Create a decoy vault that opens with a different passphrase                              |
+| `/burn`                    | Delete your vault from this machine and quit                                             |
+| `Ctrl+X`                   | Panic key: wipe the screen and memory, disconnect and lock (or quit with `--panic-exit`) |
+| `/quit` or `Ctrl+C`        | Quit                                                                                     |
 
 **Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact logs in on a new device, the client tells you.
 

@@ -71,6 +71,7 @@ pub enum Action {
     Quit,
     Login(AccountKey),
     Unlock(Arc<Identity>, Zeroizing<String>),
+    Panic,
 }
 
 impl Ui {
@@ -104,6 +105,15 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// Forgets everything: the open account, its messages, any recording or half-typed text.
+    pub fn lock(&mut self) {
+        self.recording = None;
+        self.prompt = None;
+        self.input.clear();
+        self.scroll = 0;
+        self.screen = Screen::Welcome { selected: 0 };
     }
 
     /// Sends the recording when it reaches the length limit.
@@ -149,6 +159,9 @@ impl Ui {
     fn key(&mut self, key: KeyEvent) -> Action {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            return Action::Panic;
         }
         match &mut self.screen {
             Screen::Welcome { selected } => match key.code {
@@ -424,7 +437,7 @@ impl Ui {
             }
             (None, Some(n)) => Line::from(Span::styled(n.as_str(), Style::new().fg(ACCENT_2))),
             (None, None) => Line::from(Span::styled(
-                "Enter send · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+C quit",
+                "Enter send · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+X panic · Ctrl+C quit",
                 Style::new().fg(MUTED),
             )),
         };
@@ -842,5 +855,23 @@ fn text_of(l: &crate::app::Line) -> String {
     match &l.voice {
         Some(_) => format!("♪ {} (/play)", l.text),
         None => l.text.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_key_locks_everything() {
+        let identity = Arc::new(AccountKey::generate().identity());
+        let mut ui = Ui::new("ws://127.0.0.1:1".into());
+        ui.screen = Screen::Chat(Box::new(Chat::open(identity, None).unwrap()));
+        ui.input = "half a secret".into();
+        let ctrl_x = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(ui.handle(ctrl_x), Action::Panic));
+        ui.lock();
+        assert!(matches!(ui.screen, Screen::Welcome { .. }));
+        assert!(ui.input.is_empty());
     }
 }
