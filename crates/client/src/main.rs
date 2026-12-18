@@ -30,6 +30,11 @@ struct Args {
     #[arg(long, env = "DLM_PROXY")]
     proxy: Option<String>,
 
+    /// Go through the Nym mixnet via a running `dlm-nym` bridge (127.0.0.1:1090). Stronger against
+    /// timing analysis than Tor, with a few seconds of delay; not suited to live calls.
+    #[arg(long, conflicts_with_all = ["proxy", "no_tor"])]
+    nym: bool,
+
     /// Connect directly instead of through the built-in Tor. Your IP address is visible to the relay.
     #[arg(long)]
     no_tor: bool,
@@ -44,6 +49,8 @@ struct Args {
 }
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
+
+const NYM_BRIDGE: &str = "socks5h://127.0.0.1:1090";
 
 fn setup() -> io::Result<Term> {
     enable_raw_mode()?;
@@ -68,7 +75,12 @@ async fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("no data folder; use --data-dir or --ephemeral"))?,
         ),
     };
-    let direct = args.no_tor || args.proxy.is_some() || is_local(&args.relay);
+    let proxy = if args.nym {
+        Some(NYM_BRIDGE.to_string())
+    } else {
+        args.proxy.clone()
+    };
+    let direct = args.no_tor || proxy.is_some() || is_local(&args.relay);
     let tor = match (&data_dir, direct) {
         (_, true) => TorMode::Off,
         (Some(d), false) => TorMode::Persistent(d.join("tor")),
@@ -76,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let cfg = NetConfig {
         relay: args.relay.clone(),
-        proxy: args.proxy.clone(),
+        proxy,
         tor,
     };
     net::check_config(&cfg)?;
