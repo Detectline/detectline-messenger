@@ -133,6 +133,16 @@ async fn two_clients_talk_through_a_relay() {
             .to_string()
     };
     assert_eq!(number(&alice.chat, bob_id), number(&bob.chat, alice_id));
+
+    alice.chat.submit("/timer 1h");
+    alice.chat.submit("gone soon");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[1].chat, &alice_id).contains(&"gone soon".to_string())
+    })
+    .await;
+    assert_eq!(bob.chat.contacts[0].timer, Some(3600));
+    let line = bob.chat.lines[&alice_id].last().unwrap();
+    assert!(line.expires_at.is_some());
 }
 
 #[tokio::test]

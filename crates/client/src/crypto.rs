@@ -35,10 +35,17 @@ pub enum CryptoError {
 pub enum Content {
     Text {
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u32>,
     },
     Voice {
         clip: String,
         millis: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u32>,
+    },
+    Timer {
+        secs: Option<u32>,
     },
     CallOffer {
         call: String,
@@ -55,7 +62,10 @@ pub enum Content {
 
 impl Content {
     pub fn text(body: impl Into<String>) -> Self {
-        Self::Text { body: body.into() }
+        Self::Text {
+            body: body.into(),
+            expires: None,
+        }
     }
 }
 

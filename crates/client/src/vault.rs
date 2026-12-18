@@ -33,6 +33,8 @@ pub struct Contact {
     #[serde(default)]
     pub identity_key: Option<String>,
     pub curve_key: Option<String>,
+    #[serde(default)]
+    pub timer: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,6 +196,7 @@ mod tests {
                 verified: true,
                 identity_key: None,
                 curve_key: None,
+                timer: None,
             }],
         }
     }

@@ -30,6 +30,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
+- **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
@@ -105,24 +106,25 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ## Using the client
 
-| Key or command             | What it does                                                        |
-| -------------------------- | ------------------------------------------------------------------- |
-| `Tab` / `Shift+Tab`        | Next / previous conversation                                        |
-| `Enter`                    | Send the message                                                    |
-| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels |
-| `/play`                    | Play the last voice message in the conversation                     |
-| `/call` / `/answer`        | Call the open contact / answer an incoming call                     |
-| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                   |
-| `/hangup` / `/mute`        | End or decline a call / mute your microphone                        |
-| `/add <account ID> [name]` | Add a contact                                                       |
-| `/rename <name>`           | Rename the open contact                                             |
-| `/remove`                  | Remove the open contact and forget its session                      |
-| `/verify`                  | Show the safety number to compare with your contact                 |
-| `/verified`                | Mark the open contact as verified after comparing the safety number |
-| `/id`                      | Show your account ID                                                |
-| `/clear`                   | Clear the open conversation from the screen                         |
-| `/burn`                    | Delete your vault from this machine and quit                        |
-| `/quit` or `Ctrl+C`        | Quit                                                                |
+| Key or command             | What it does                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`        | Next / previous conversation                                                          |
+| `Enter`                    | Send the message                                                                      |
+| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                   |
+| `/play`                    | Play the last voice message in the conversation                                       |
+| `/call` / `/answer`        | Call the open contact / answer an incoming call                                       |
+| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w` |
+| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                     |
+| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                          |
+| `/add <account ID> [name]` | Add a contact                                                                         |
+| `/rename <name>`           | Rename the open contact                                                               |
+| `/remove`                  | Remove the open contact and forget its session                                        |
+| `/verify`                  | Show the safety number to compare with your contact                                   |
+| `/verified`                | Mark the open contact as verified after comparing the safety number                   |
+| `/id`                      | Show your account ID                                                                  |
+| `/clear`                   | Clear the open conversation from the screen                                           |
+| `/burn`                    | Delete your vault from this machine and quit                                          |
+| `/quit` or `Ctrl+C`        | Quit                                                                                  |
 
 **Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact logs in on a new device, the client tells you.
 
@@ -158,6 +160,13 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 - Audio is Opus at a constant 12 kbit/s. Every 60 ms the client sends one packet holding three 20 ms frames, sealed with XChaCha20-Poly1305 under the call key (the call ID as associated data). Every packet is the same size and they keep flowing while you're silent or muted, so the relay can't tell when anyone speaks.
 - Packets travel through the relay as real-time streams: forwarded only while the recipient is online and never stored. There is no WebRTC or direct connection, so no IP address ever reaches the other side.
 - A small jitter buffer reorders packets and Opus conceals lost ones. Over Tor expect around half a second to a second of delay.
+
+### Disappearing messages
+
+- `/timer` sets a timer for the open conversation, from 5 seconds to 4 weeks. Both sides are told and switch to the same setting.
+- Every message carries its own timer inside the encrypted payload, so it disappears on time even if the two sides briefly disagree on the setting. The clock starts when a message is sent or received.
+- Messages are never written to disk in the first place, so this is about the screen: a message disappears from both conversations while the app is running.
+- Your contact's client honors the timer, but nothing stops a modified client, a screenshot or a camera from keeping a copy.
 
 ### Voice masking
 
