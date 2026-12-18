@@ -31,6 +31,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
+- **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
 - **Tor built in.** The client carries its own Tor (Arti), so your IP address stays hidden without installing anything else. Relays can run as onion services.
 
 ## Get started
@@ -94,6 +95,8 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `Enter`                    | Send the message                                                    |
 | `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels |
 | `/play`                    | Play the last voice message in the conversation                     |
+| `/call` / `/answer`        | Call the open contact / answer an incoming call                     |
+| `/hangup` / `/mute`        | End or decline a call / mute your microphone                        |
 | `/add <account ID> [name]` | Add a contact                                                       |
 | `/rename <name>`           | Rename the open contact                                             |
 | `/remove`                  | Remove the open contact and forget its session                      |
@@ -132,9 +135,17 @@ The relay sends a random 32-byte challenge. The client signs it, with a domain s
 - The first message carries the sender's account ID, identity public key and a signature binding them to the session key, all inside the ciphertext. The relay doesn't see who a message is from in the envelope.
 - Every frame on the wire, in both directions, is padded to a multiple of 1 KiB, so message length doesn't show what you said.
 
+### Calls
+
+- The caller sends a random 256-bit call key and call ID inside an end-to-end encrypted Olm message. Offers older than a minute are treated as missed calls.
+- Audio is Opus at a constant 12 kbit/s. Every 60 ms the client sends one packet holding three 20 ms frames, sealed with XChaCha20-Poly1305 under the call key (the call ID as associated data). Every packet is the same size and they keep flowing while you're silent or muted, so the relay can't tell when anyone speaks.
+- Packets travel through the relay as real-time streams: forwarded only while the recipient is online and never stored. There is no WebRTC or direct connection, so no IP address ever reaches the other side.
+- A small jitter buffer reorders packets and Opus conceals lost ones. Over Tor expect around half a second to a second of delay.
+
 ### The relay
 
 - Holds key bundles and mailboxes in memory only. Restarting it erases everything.
+- Forwards call audio only to connected accounts and never stores it.
 - Delivers a message immediately if the recipient is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per account) and deletes it as soon as it's delivered.
 - Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
 - Limits connection, message and key-fetch rates per connection.
@@ -166,6 +177,8 @@ No tool protects everything. Know the limits before you rely on it:
 - **A compromised computer is game over.** Malware on your machine can read your screen and your keys.
 - **Your account key is everything.** Anyone with it can log in as you. Lose it and the account is gone for good.
 - **One device per account.** Logging in on a second machine takes over the account; messages sent to the old device's sessions can't be read on the new one.
+- **Your voice is yours.** Calls and voice messages hide your network identity, not your voice. Anyone you talk to can recognize or record it.
+- **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
 - **Not independently audited.** vodozemac has been audited; this application has not.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.

@@ -161,6 +161,18 @@ impl Relay {
         Ok(())
     }
 
+    /// Forwards real-time data if the recipient is online. Returns false if it was dropped.
+    pub fn stream(&self, to: AccountId, data: String) -> bool {
+        let inner = self.lock();
+        match inner.online.get(&to) {
+            Some(online) => online
+                .tx
+                .try_send(Outgoing::Msg(ServerMsg::Stream { data }))
+                .is_ok(),
+            None => false,
+        }
+    }
+
     pub fn ack(&self, account: AccountId, ids: &[u64]) {
         let mut inner = self.lock();
         if let Some(queue) = inner.mailboxes.get_mut(&account) {

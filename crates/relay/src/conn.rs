@@ -5,7 +5,7 @@ use dlm_proto::encoding::b64;
 use dlm_proto::sign::{auth_message, verify_bundle, verify_identity};
 use dlm_proto::{
     decode_frame, encode_frame, AccountId, ClientMsg, ErrorCode, ServerMsg, MAX_CIPHERTEXT,
-    MAX_FRAME, MAX_ONE_TIME_KEYS, PROTOCOL_VERSION,
+    MAX_FRAME, MAX_ONE_TIME_KEYS, MAX_STREAM_DATA, PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
@@ -23,23 +23,30 @@ const RATE_PER_SEC: f64 = 10.0;
 const RATE_BURST: f64 = 40.0;
 const FETCH_COST: f64 = 5.0;
 
+const STREAM_PER_SEC: f64 = 30.0;
+const STREAM_BURST: f64 = 60.0;
+
 struct RateLimit {
     tokens: f64,
+    rate: f64,
+    burst: f64,
     last: Instant,
 }
 
 impl RateLimit {
-    fn new() -> Self {
+    fn new(rate: f64, burst: f64) -> Self {
         Self {
-            tokens: RATE_BURST,
+            tokens: burst,
+            rate,
+            burst,
             last: Instant::now(),
         }
     }
 
     fn take(&mut self, cost: f64) -> bool {
         let now = Instant::now();
-        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * RATE_PER_SEC)
-            .min(RATE_BURST);
+        self.tokens =
+            (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
         self.last = now;
         if self.tokens >= cost {
             self.tokens -= cost;
@@ -94,7 +101,8 @@ where
         .await;
 
     let mut account: Option<AccountId> = None;
-    let mut limit = RateLimit::new();
+    let mut limit = RateLimit::new(RATE_PER_SEC, RATE_BURST);
+    let mut stream_limit = RateLimit::new(STREAM_PER_SEC, STREAM_BURST);
     let opened = Instant::now();
 
     loop {
@@ -123,7 +131,14 @@ where
         } else {
             1.0
         };
-        if !limit.take(cost) {
+        let allowed = match msg {
+            ClientMsg::Stream { .. } => stream_limit.take(1.0),
+            _ => limit.take(cost),
+        };
+        if matches!(msg, ClientMsg::Stream { .. }) && !allowed {
+            continue;
+        }
+        if !allowed {
             let reference = match &msg {
                 ClientMsg::Send { reference, .. } => Some(*reference),
                 _ => None,
@@ -226,6 +241,17 @@ where
                 } else {
                     Some(ServerMsg::Error {
                         code: ErrorCode::BadRequest,
+                        reference: None,
+                    })
+                }
+            }
+            (Some(_), ClientMsg::Stream { to, data }) => {
+                if data.len() <= MAX_STREAM_DATA {
+                    relay.stream(to, data);
+                    None
+                } else {
+                    Some(ServerMsg::Error {
+                        code: ErrorCode::TooLarge,
                         reference: None,
                     })
                 }

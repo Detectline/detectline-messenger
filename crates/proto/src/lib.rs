@@ -19,3 +19,5 @@ pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_CIPHERTEXT: usize = 48 * 1024;
 
 pub const MAX_ONE_TIME_KEYS: usize = 100;
+
+pub const MAX_STREAM_DATA: usize = 2048;

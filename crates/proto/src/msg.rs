@@ -50,6 +50,11 @@ pub enum ClientMsg {
     Ack {
         ids: Vec<u64>,
     },
+    /// Real-time data (call audio) for an online account. Never stored; dropped if they're offline.
+    Stream {
+        to: AccountId,
+        data: String,
+    },
     Ping,
 }
 
@@ -90,6 +95,9 @@ pub enum ServerMsg {
     Error {
         code: ErrorCode,
         reference: Option<u64>,
+    },
+    Stream {
+        data: String,
     },
     Pong,
 }

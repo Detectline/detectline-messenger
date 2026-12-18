@@ -4,11 +4,12 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use dlm::app::Chat;
+use dlm::app::{CallState, Chat};
 use dlm::net::{self, NetConfig};
 use dlm::tor::TorMode;
 use dlm::tui::{Action, Screen, Ui};
 use dlm::vault::Vault;
+use dlm::voice::call::CallEngine;
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -116,12 +117,18 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
     let mut input = EventStream::new();
     let (event_tx, mut event_rx) = mpsc::channel(256);
     let mut outbox: Option<mpsc::Sender<dlm_proto::ClientMsg>> = None;
+    let mut engine: Option<([u8; 16], CallEngine)> = None;
 
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
         terminal.draw(|f| ui.draw(f))?;
         tokio::select! {
-            _ = tick.tick() => ui.tick(),
+            _ = tick.tick() => {
+                ui.tick();
+                if let Screen::Chat(chat) = &mut ui.screen {
+                    chat.tick();
+                }
+            }
             ev = input.next() => match ev {
                 Some(Ok(ev)) => match ui.handle(ev) {
                     Action::Quit => break,
@@ -157,6 +164,32 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
                     let _ = tx.try_send(msg);
                 }
             }
+            let wanted = match &chat.call {
+                CallState::Active(info) => Some(info.clone()),
+                _ => None,
+            };
+            let running = engine.as_ref().map(|(id, _)| *id);
+            if running != wanted.as_ref().map(|i| i.call_id) {
+                engine = None;
+                if let (Some(info), Some(tx)) = (wanted, &outbox) {
+                    match CallEngine::start(info.peer, info.media_key(), tx.clone()) {
+                        Ok(e) => engine = Some((info.call_id, e)),
+                        Err(e) => {
+                            chat.notice = Some(format!("Audio failed: {e}"));
+                            chat.hang_up("Call ended: no audio device.");
+                        }
+                    }
+                }
+            }
+            if let Some((_, e)) = &engine {
+                e.muted
+                    .store(chat.muted, std::sync::atomic::Ordering::Relaxed);
+                for data in chat.media_in.drain(..) {
+                    e.receive(data);
+                }
+            } else {
+                chat.media_in.clear();
+            }
             for clip in chat.play_requests.drain(..) {
                 match dlm::voice::codec::decode_clip(&clip) {
                     Ok(samples) => dlm::voice::audio::play(samples),
@@ -168,6 +201,7 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
             }
         }
     }
+    drop(engine);
     drop(outbox);
     Ok(())
 }

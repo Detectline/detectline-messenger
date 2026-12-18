@@ -1,7 +1,7 @@
 //! Terminal screens: drawing and key handling.
 
 use crate::account::AccountKey;
-use crate::app::{Chat, LineKind, Status, MAX_MESSAGE_CHARS};
+use crate::app::{CallState, Chat, LineKind, Status, MAX_MESSAGE_CHARS};
 use crate::voice::audio::Recorder;
 use crate::voice::codec::{encode_clip, MAX_CLIP_MS};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -581,6 +581,22 @@ fn top_bar(chat: &Chat) -> Line<'_> {
         Span::raw("  "),
         Span::styled(status, Style::new().fg(color)),
     ];
+    let call = match &chat.call {
+        CallState::Idle => None,
+        CallState::Outgoing(_) => Some("  ☎ calling…".to_string()),
+        CallState::Incoming(_) => Some("  ☎ incoming call: /answer".to_string()),
+        CallState::Active(i) => {
+            let secs = i.since.elapsed().as_secs();
+            let mute = if chat.muted { " (muted)" } else { "" };
+            Some(format!("  ☎ in call {}:{:02}{mute}", secs / 60, secs % 60))
+        }
+    };
+    if let Some(call) = call {
+        spans.push(Span::styled(
+            call,
+            Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD),
+        ));
+    }
     if chat.ephemeral() {
         spans.push(Span::styled("  ephemeral", Style::new().fg(ACCENT_2)));
     }

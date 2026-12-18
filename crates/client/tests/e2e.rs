@@ -218,3 +218,57 @@ async fn voice_message_arrives_and_decodes() {
     bob.chat.submit("/play");
     assert_eq!(bob.chat.play_requests.len(), 1);
 }
+
+#[tokio::test]
+async fn call_signaling_and_media_through_the_relay() {
+    use dlm::app::CallState;
+    use dlm::voice::call::{FRAMES_PER_PACKET, PACKET_FRAME_BYTES};
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob_id = bob.identity.id;
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit("/call");
+    assert!(matches!(alice.chat.call, CallState::Outgoing(_)));
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        matches!(p[1].chat.call, CallState::Incoming(_))
+    })
+    .await;
+    bob.chat.select(0);
+    bob.chat.submit("/answer");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        matches!(p[0].chat.call, CallState::Active(_))
+            && matches!(p[1].chat.call, CallState::Active(_))
+    })
+    .await;
+
+    let alice_key = alice.chat.call.info().unwrap().media_key();
+    let frames: Vec<Vec<u8>> = (0..FRAMES_PER_PACKET)
+        .map(|i| vec![i as u8; PACKET_FRAME_BYTES])
+        .collect();
+    let data = alice_key.seal(7, &frames).unwrap();
+    alice
+        .chat
+        .outbox
+        .push(dlm_proto::ClientMsg::Stream { to: bob_id, data });
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        !p[1].chat.media_in.is_empty()
+    })
+    .await;
+    let bob_key = bob.chat.call.info().unwrap().media_key();
+    assert_eq!(bob_key.open(&bob.chat.media_in[0]).unwrap(), (7, frames));
+
+    alice.chat.submit("/hangup");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        matches!(p[1].chat.call, CallState::Idle)
+    })
+    .await;
+    assert!(matches!(alice.chat.call, CallState::Idle));
+}
