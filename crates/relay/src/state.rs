@@ -1,7 +1,4 @@
 //! The relay's memory: key bundles, mailboxes and who is online.
-//!
-//! Nothing here is ever written to disk. Restarting the relay forgets every account, key and
-//! undelivered message, which is the point.
 
 use dlm_proto::{AccountId, Bundle, ErrorCode, OneTimeKey, ServerMsg};
 use std::collections::{HashMap, VecDeque};
@@ -9,16 +6,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// When an account has fewer unclaimed one-time keys than this, it's told to publish more.
 pub const KEYS_LOW: usize = 10;
 
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// How long an undelivered message is kept.
     pub mailbox_ttl: Duration,
-    /// The most undelivered messages kept per account.
     pub mailbox_max: usize,
-    /// How long a bundle is kept after its owner last published it.
     pub bundle_ttl: Duration,
 }
 
@@ -32,11 +25,9 @@ impl Default for Limits {
     }
 }
 
-/// What the relay pushes to a connection's writer task.
 #[derive(Debug)]
 pub enum Outgoing {
     Msg(ServerMsg),
-    /// Send this, then close the connection.
     Final(ServerMsg),
 }
 
@@ -79,13 +70,9 @@ impl Relay {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        // A panic while holding the lock can't leave the maps in a state worse than "some entries
-        // missing", so keep serving instead of taking the whole relay down.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Marks `account` as online on connection `conn` and returns its queued messages. A previous
-    /// connection for the same account is told it was replaced and closed.
     pub fn login(
         &self,
         account: AccountId,
@@ -114,7 +101,6 @@ impl Relay {
             .unwrap_or_default()
     }
 
-    /// Forgets that `account` is online, if `conn` is still the connection that holds it.
     pub fn logout(&self, account: AccountId, conn: u64) {
         let mut inner = self.lock();
         if inner.online.get(&account).is_some_and(|o| o.conn == conn) {
@@ -122,7 +108,6 @@ impl Relay {
         }
     }
 
-    /// Replaces the account's bundle. The caller has already verified it.
     pub fn publish(&self, account: AccountId, mut bundle: Bundle) {
         let keys: VecDeque<OneTimeKey> = std::mem::take(&mut bundle.one_time_keys).into();
         self.lock().bundles.insert(
@@ -135,8 +120,6 @@ impl Relay {
         );
     }
 
-    /// Returns `account`'s bundle with one one-time key claimed for the caller (or the fallback key
-    /// when they've run out). Tells the owner to publish more when they run low.
     pub fn fetch(&self, account: AccountId) -> Option<Bundle> {
         let mut inner = self.lock();
         let stored = inner.bundles.get_mut(&account)?;
@@ -155,8 +138,6 @@ impl Relay {
         Some(bundle)
     }
 
-    /// Queues an encrypted message for `to` and pushes it right away if they're online. The message
-    /// stays queued until the recipient acknowledges it, so a dropped connection loses nothing.
     pub fn send(&self, to: AccountId, ciphertext: String) -> Result<(), ErrorCode> {
         let mut inner = self.lock();
         inner.next_id += 1;
@@ -180,7 +161,6 @@ impl Relay {
         Ok(())
     }
 
-    /// Deletes delivered messages from the account's mailbox.
     pub fn ack(&self, account: AccountId, ids: &[u64]) {
         let mut inner = self.lock();
         if let Some(queue) = inner.mailboxes.get_mut(&account) {
@@ -191,7 +171,6 @@ impl Relay {
         }
     }
 
-    /// Drops expired messages and stale bundles.
     pub fn sweep(&self) {
         let now = Instant::now();
         let bundle_ttl = self.limits.bundle_ttl;
@@ -205,7 +184,6 @@ impl Relay {
             .retain(|_, b| now.duration_since(b.updated) < bundle_ttl);
     }
 
-    /// Counts for the periodic status line: totals only, never which accounts.
     pub fn counts(&self) -> (usize, usize, usize) {
         let inner = self.lock();
         let queued = inner.mailboxes.values().map(VecDeque::len).sum();
@@ -293,7 +271,6 @@ mod tests {
             old_rx.try_recv(),
             Ok(Outgoing::Final(ServerMsg::Replaced))
         ));
-        // The old connection logging out doesn't knock out the new one
         relay.logout(id(1), 1);
         assert_eq!(relay.counts().0, 1);
     }

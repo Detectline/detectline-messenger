@@ -46,7 +46,6 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// The vault for this identity inside `dir`. The file name is a hash of the account ID.
     pub fn new(dir: &Path, identity: &Identity) -> Self {
         let digest = Sha256::new()
             .chain_update(b"detectline-messenger/vault-name/v1")
@@ -96,7 +95,6 @@ impl Vault {
             .map_err(|_| VaultError::Corrupt)
     }
 
-    /// Encrypts and writes atomically: a temporary file, synced, then renamed over the old one.
     pub fn save(&self, identity: &Identity, data: &VaultData) -> Result<(), VaultError> {
         let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|_| VaultError::Corrupt)?);
         let mut nonce = [0u8; NONCE_LEN];
@@ -125,7 +123,6 @@ impl Vault {
         Ok(())
     }
 
-    /// Overwrites the vault with random bytes, then deletes it.
     pub fn burn(&self) -> Result<(), VaultError> {
         if let Ok(meta) = fs::metadata(&self.path) {
             let mut noise = vec![0u8; meta.len() as usize];

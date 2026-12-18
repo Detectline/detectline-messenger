@@ -1,11 +1,4 @@
 //! Frames: how a message travels in one WebSocket binary message.
-//!
-//! ```text
-//! | length: u32 big-endian | JSON message (length bytes) | zero padding |
-//! ```
-//!
-//! The whole frame is padded up to a multiple of [`PAD_BLOCK`], so an observer who can see frame
-//! sizes (or a relay that measures them) learns only a coarse bucket, not the length of the text.
 
 use crate::{MAX_FRAME, PAD_BLOCK};
 use serde::de::DeserializeOwned;
@@ -23,7 +16,6 @@ pub enum FrameError {
     Json(#[from] serde_json::Error),
 }
 
-/// Serializes a message and pads it into a frame.
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     let json = serde_json::to_vec(msg)?;
     let used = 4 + json.len();
@@ -38,13 +30,11 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     Ok(frame)
 }
 
-/// Reads a frame back into a message. Rejects frames that aren't padded the way the protocol says,
-/// so a buggy or hostile peer can't make the other side leak sizes by answering in kind.
 pub fn decode_frame<T: DeserializeOwned>(frame: &[u8]) -> Result<T, FrameError> {
     if frame.len() > MAX_FRAME {
         return Err(FrameError::TooLarge);
     }
-    if frame.is_empty() || frame.len() % PAD_BLOCK != 0 {
+    if frame.is_empty() || !frame.len().is_multiple_of(PAD_BLOCK) {
         return Err(FrameError::Unpadded);
     }
     let len =

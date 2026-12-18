@@ -1,9 +1,4 @@
 //! Account IDs: the short code people share to find each other.
-//!
-//! An account ID is the first 80 bits of SHA-256 over the account's Ed25519 identity public key,
-//! written as 16 Crockford base32 characters in groups of four (`K7QD-M2XA-9FZB-W4RT`). Because it
-//! is derived from the key, adding someone by their exact ID pins their identity key: nobody can
-//! present a different key for the same ID without a second preimage on SHA-256.
 
 use crate::encoding::{crockford, group4, strip_separators};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -13,7 +8,6 @@ use std::str::FromStr;
 
 pub const ACCOUNT_ID_LEN: usize = 10;
 
-/// Domain separation for the ID hash, so the same key hashed elsewhere never collides with an ID.
 const ID_CONTEXT: &[u8] = b"detectline-messenger/account-id/v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,7 +22,6 @@ pub enum IdError {
 }
 
 impl AccountId {
-    /// The account ID that belongs to an Ed25519 identity public key.
     pub fn from_identity_key(identity_key: &[u8; 32]) -> Self {
         let digest = Sha256::new()
             .chain_update(ID_CONTEXT)
@@ -39,7 +32,6 @@ impl AccountId {
         Self(id)
     }
 
-    /// Does this ID belong to the given identity key?
     pub fn matches(&self, identity_key: &[u8; 32]) -> bool {
         *self == Self::from_identity_key(identity_key)
     }
@@ -48,7 +40,6 @@ impl AccountId {
         &self.0
     }
 
-    /// The ID without dashes.
     pub fn compact(&self) -> String {
         crockford().encode(&self.0)
     }

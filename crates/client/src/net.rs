@@ -239,7 +239,6 @@ async fn write<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| err(e.to_string()))
 }
 
-/// Keeps a connection to the relay alive, reconnecting with backoff, until `outbox` is closed.
 pub fn spawn(
     cfg: NetConfig,
     identity: Arc<Identity>,

@@ -1,7 +1,4 @@
 //! The exact bytes that get signed, and how signatures are checked.
-//!
-//! Every signed message starts with its own context label, so a signature made for one purpose
-//! (logging in, publishing keys, binding a session) can never be replayed as another.
 
 use crate::encoding::unb64_array;
 use crate::id::AccountId;
@@ -22,12 +19,10 @@ pub enum SignError {
     BadSignature,
 }
 
-/// Signed by the client to log in: the relay's random challenge nonce.
 pub fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
     [AUTH_CONTEXT, nonce].concat()
 }
 
-/// Signed by the identity key when publishing a bundle: binds the Olm session keys to the account.
 pub fn bundle_message(
     account_id: &AccountId,
     curve_key: &[u8; 32],
@@ -42,13 +37,10 @@ pub fn bundle_message(
     .concat()
 }
 
-/// Signed by the identity key inside every encrypted message: proves to the recipient that the
-/// Olm session they decrypted with belongs to the account the sender claims to be.
 pub fn binding_message(account_id: &AccountId, curve_key: &[u8; 32]) -> Vec<u8> {
     [BINDING_CONTEXT, account_id.as_bytes(), curve_key].concat()
 }
 
-/// Checks that `identity_key` belongs to `account_id` and signed `message`.
 pub fn verify_identity(
     account_id: &AccountId,
     identity_key: &str,
@@ -66,7 +58,6 @@ pub fn verify_identity(
     Ok(key)
 }
 
-/// Checks a bundle: the identity key hashes to the ID and signs the session keys.
 pub fn verify_bundle(account_id: &AccountId, bundle: &Bundle) -> Result<(), SignError> {
     let curve = unb64_array::<32>(&bundle.curve_key).ok_or(SignError::Encoding)?;
     let signing = unb64_array::<32>(&bundle.signing_key).ok_or(SignError::Encoding)?;
@@ -145,7 +136,6 @@ mod tests {
         let auth_sig = b64(&key.sign(&auth_message(&nonce)).to_bytes());
         let pub_b64 = b64(key.verifying_key().as_bytes());
         assert!(verify_identity(&id, &pub_b64, &auth_message(&nonce), &auth_sig).is_ok());
-        // The same signature doesn't pass as a session binding
         assert_eq!(
             verify_identity(&id, &pub_b64, &binding_message(&id, &nonce), &auth_sig),
             Err(SignError::BadSignature)

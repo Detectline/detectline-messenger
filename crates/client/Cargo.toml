@@ -39,3 +39,6 @@ zeroize.workspace = true
 [dev-dependencies]
 dlm-relay = { path = "../relay" }
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

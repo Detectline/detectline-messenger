@@ -17,14 +17,10 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-/// A connection must log in within this time.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
-/// A connection that sends nothing (not even a ping) for this long is closed.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// Requests per second a connection may make on average, and how many it may burst.
 const RATE_PER_SEC: f64 = 10.0;
 const RATE_BURST: f64 = 40.0;
-/// Fetching a bundle claims a one-time key, so it costs more than other requests.
 const FETCH_COST: f64 = 5.0;
 
 struct RateLimit {
@@ -69,7 +65,6 @@ pub async fn handle(stream: TcpStream, relay: Arc<Relay>, conn: u64) {
     let (mut sink, mut source) = ws.split();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(256);
 
-    // Writer: everything to this client goes through one task, padded into frames.
     let writer = tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
             let (msg, last) = match out {
@@ -108,7 +103,6 @@ pub async fn handle(stream: TcpStream, relay: Arc<Relay>, conn: u64) {
         let frame = match tokio::time::timeout(timeout, source.next()).await {
             Ok(Some(Ok(Message::Binary(data)))) => data,
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-            // Text frames, close frames, errors and timeouts all end the connection
             _ => break,
         };
         if writer.is_finished() {
