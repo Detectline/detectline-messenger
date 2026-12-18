@@ -5,11 +5,14 @@ use crate::crypto::{Content, Crypto, CryptoError};
 use crate::net::NetEvent;
 use crate::safety::safety_number;
 use crate::vault::{Contact, Vault, VaultData};
+use crate::voice::call::MediaKey;
 use crate::voice::codec::MAX_CLIP_MS;
 use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 const MAX_NAME_CHARS: usize = 32;
@@ -52,6 +55,48 @@ pub enum Status {
     Replaced,
 }
 
+pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
+const OFFER_MAX_AGE_SECS: u64 = 60;
+
+#[derive(Clone)]
+pub struct CallInfo {
+    pub peer: AccountId,
+    pub call_id: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+    pub since: Instant,
+}
+
+impl CallInfo {
+    pub fn media_key(&self) -> MediaKey {
+        MediaKey::new(*self.key, self.call_id)
+    }
+}
+
+#[derive(Clone, Default)]
+pub enum CallState {
+    #[default]
+    Idle,
+    Outgoing(CallInfo),
+    Incoming(CallInfo),
+    Active(CallInfo),
+}
+
+impl CallState {
+    pub fn info(&self) -> Option<&CallInfo> {
+        match self {
+            CallState::Idle => None,
+            CallState::Outgoing(c) | CallState::Incoming(c) | CallState::Active(c) => Some(c),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub struct Chat {
     pub identity: Arc<Identity>,
     crypto: Crypto,
@@ -66,6 +111,9 @@ pub struct Chat {
     pub quit: bool,
     pending: HashMap<AccountId, Vec<(u64, Content)>>,
     pub play_requests: Vec<Arc<Vec<u8>>>,
+    pub call: CallState,
+    pub muted: bool,
+    pub media_in: Vec<String>,
     awaiting_bundle: HashSet<AccountId>,
     in_flight: HashMap<u64, AccountId>,
     next_ref: u64,
@@ -95,6 +143,9 @@ impl Chat {
             quit: false,
             pending: HashMap::new(),
             play_requests: Vec::new(),
+            call: CallState::Idle,
+            muted: false,
+            media_in: Vec::new(),
             awaiting_bundle: HashSet::new(),
             in_flight: HashMap::new(),
             next_ref: 1,
@@ -232,6 +283,11 @@ impl Chat {
                 });
             }
             ServerMsg::KeysLow { .. } => self.publish_keys(),
+            ServerMsg::Stream { data } => {
+                if matches!(self.call, CallState::Active(_)) && self.media_in.len() < 256 {
+                    self.media_in.push(data);
+                }
+            }
             ServerMsg::Challenge { .. }
             | ServerMsg::AuthOk
             | ServerMsg::Replaced
@@ -265,7 +321,23 @@ impl Chat {
                 if new_device {
                     self.system(incoming.from, format!("{name} logged in on a new device. Its keys are signed by their account."));
                 }
+                let from = incoming.from;
                 let (text, voice) = match incoming.content {
+                    Content::CallOffer { call, key, sent_at } => {
+                        self.on_call_offer(from, &call, &key, sent_at);
+                        self.save();
+                        return;
+                    }
+                    Content::CallAnswer { call } => {
+                        self.on_call_answer(from, &call);
+                        self.save();
+                        return;
+                    }
+                    Content::CallEnd { call } => {
+                        self.on_call_end(from, &call);
+                        self.save();
+                        return;
+                    }
                     Content::Text { body } => (body, None),
                     Content::Voice { clip, millis } => match unb64(&clip) {
                         Some(clip) if millis <= MAX_CLIP_MS + 1000 => (
@@ -446,6 +518,20 @@ impl Chat {
             "quit" | "exit" => self.quit = true,
             "help" => self.system_here(HELP),
             "play" => self.cmd_play(),
+            "call" => self.cmd_call(),
+            "answer" => self.cmd_answer(),
+            "hangup" => self.hang_up("Call ended."),
+            "mute" => {
+                self.muted = !self.muted;
+                self.notice = Some(
+                    if self.muted {
+                        "Microphone muted."
+                    } else {
+                        "Microphone on."
+                    }
+                    .into(),
+                );
+            }
             _ => self.notice = Some(format!("Unknown command /{name}. Type /help.")),
         }
     }
@@ -542,6 +628,164 @@ impl Chat {
         );
     }
 
+    fn send_signal(&mut self, to: AccountId, content: Content) {
+        let reference = self.next_ref;
+        self.next_ref += 1;
+        if self.crypto.has_session(&to) {
+            self.encrypt_and_send(to, reference, &content);
+            self.save();
+        } else {
+            self.pending
+                .entry(to)
+                .or_default()
+                .push((reference, content));
+            if self.awaiting_bundle.insert(to) {
+                self.outbox.push(ClientMsg::FetchBundle { account_id: to });
+            }
+        }
+    }
+
+    fn name_of(&self, id: &AccountId) -> String {
+        self.contact_index(id)
+            .map(|i| self.contacts[i].name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn cmd_call(&mut self) {
+        let Some(peer) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        if !matches!(self.call, CallState::Idle) {
+            self.notice = Some("Already in a call. /hangup first.".into());
+            return;
+        }
+        let media = MediaKey::random();
+        let info = CallInfo {
+            peer,
+            call_id: *media.call_id(),
+            key: Zeroizing::new(*media.key_bytes()),
+            since: Instant::now(),
+        };
+        let offer = Content::CallOffer {
+            call: b64(&info.call_id),
+            key: b64(&info.key[..]),
+            sent_at: unix_now(),
+        };
+        self.call = CallState::Outgoing(info);
+        self.send_signal(peer, offer);
+        self.system(peer, "Calling… /hangup to cancel.");
+    }
+
+    fn cmd_answer(&mut self) {
+        let CallState::Incoming(info) = self.call.clone() else {
+            self.notice = Some("No incoming call.".into());
+            return;
+        };
+        let peer = info.peer;
+        let call = b64(&info.call_id);
+        self.call = CallState::Active(CallInfo {
+            since: Instant::now(),
+            ..info
+        });
+        self.send_signal(peer, Content::CallAnswer { call });
+        self.system(
+            peer,
+            "Call connected. /mute toggles your microphone, /hangup ends the call.",
+        );
+    }
+
+    pub fn hang_up(&mut self, reason: &str) {
+        let Some(info) = self.call.info().cloned() else {
+            self.notice = Some("No call to end.".into());
+            return;
+        };
+        self.call = CallState::Idle;
+        self.media_in.clear();
+        self.send_signal(
+            info.peer,
+            Content::CallEnd {
+                call: b64(&info.call_id),
+            },
+        );
+        self.system(info.peer, reason);
+    }
+
+    fn on_call_offer(&mut self, from: AccountId, call: &str, key: &str, sent_at: u64) {
+        let (Some(call_id), Some(key)) = (unb64_array::<16>(call), unb64_array::<32>(key)) else {
+            return;
+        };
+        if unix_now().saturating_sub(sent_at) > OFFER_MAX_AGE_SECS {
+            self.system(from, format!("Missed call from {}.", self.name_of(&from)));
+            return;
+        }
+        if !matches!(self.call, CallState::Idle) {
+            self.send_signal(
+                from,
+                Content::CallEnd {
+                    call: call.to_string(),
+                },
+            );
+            self.system(
+                from,
+                format!("{} called while you were busy.", self.name_of(&from)),
+            );
+            return;
+        }
+        self.call = CallState::Incoming(CallInfo {
+            peer: from,
+            call_id,
+            key: Zeroizing::new(key),
+            since: Instant::now(),
+        });
+        let name = self.name_of(&from);
+        self.system(
+            from,
+            format!("Incoming call from {name}. /answer or /hangup."),
+        );
+        self.notice = Some(format!(
+            "Incoming call from {name}: open the conversation and type /answer."
+        ));
+    }
+
+    fn on_call_answer(&mut self, from: AccountId, call: &str) {
+        if let CallState::Outgoing(info) = self.call.clone() {
+            if info.peer == from && b64(&info.call_id) == call {
+                self.call = CallState::Active(CallInfo {
+                    since: Instant::now(),
+                    ..info
+                });
+                self.system(
+                    from,
+                    "Call connected. /mute toggles your microphone, /hangup ends the call.",
+                );
+            }
+        }
+    }
+
+    fn on_call_end(&mut self, from: AccountId, call: &str) {
+        if self
+            .call
+            .info()
+            .is_some_and(|i| i.peer == from && b64(&i.call_id) == call)
+        {
+            self.call = CallState::Idle;
+            self.media_in.clear();
+            self.system(from, "Call ended.");
+        }
+    }
+
+    /// Gives up on calls nobody answered.
+    pub fn tick(&mut self) {
+        let ringing = match &self.call {
+            CallState::Outgoing(i) | CallState::Incoming(i) => i.since.elapsed() >= RING_TIMEOUT,
+            _ => false,
+        };
+        if ringing {
+            self.hang_up("No answer.");
+        }
+    }
+
     fn cmd_play(&mut self) {
         let id = self.current().map(|c| c.id);
         let clip = id.and_then(|id| self.lines.get(&id)).and_then(|l| {
@@ -572,7 +816,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /play (last voice message) · /call · /answer · /hangup · /mute · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
 
 #[cfg(test)]
 mod tests {

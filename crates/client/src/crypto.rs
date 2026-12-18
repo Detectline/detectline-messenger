@@ -33,8 +33,24 @@ pub enum CryptoError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Content {
-    Text { body: String },
-    Voice { clip: String, millis: u32 },
+    Text {
+        body: String,
+    },
+    Voice {
+        clip: String,
+        millis: u32,
+    },
+    CallOffer {
+        call: String,
+        key: String,
+        sent_at: u64,
+    },
+    CallAnswer {
+        call: String,
+    },
+    CallEnd {
+        call: String,
+    },
 }
 
 impl Content {
