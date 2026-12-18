@@ -2,6 +2,7 @@
 
 use crate::account::Identity;
 use crate::crypto::{Content, Crypto, CryptoError};
+use crate::files::{self, FileInfo};
 use crate::net::NetEvent;
 use crate::safety::safety_number;
 use crate::vault::{Contact, Settings, Vault, VaultData};
@@ -12,7 +13,63 @@ use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
 
 const DEVICE_REFRESH: Duration = Duration::from_secs(600);
+const CHUNK_WINDOW: usize = 8;
+
+struct Upload {
+    to: AccountId,
+    line_ref: u64,
+    info: Arc<FileInfo>,
+    chunks: Vec<String>,
+    next: usize,
+    stored: usize,
+    content: Content,
+}
+
+struct Download {
+    info: Arc<FileInfo>,
+    parts: Vec<Option<Vec<u8>>>,
+    next: usize,
+    got: usize,
+}
+
+fn file_content(info: &FileInfo, expires: Option<u32>, id: u64) -> Content {
+    Content::File {
+        name: info.name.clone(),
+        size: info.size,
+        blob: b64(&info.blob),
+        key: b64(&info.key),
+        chunks: info.chunks,
+        sha256: b64(&info.sha256),
+        expires,
+        id: Some(id),
+    }
+}
+
+fn file_info(
+    name: &str,
+    size: u64,
+    blob: &str,
+    key: &str,
+    chunks: u32,
+    sha256: &str,
+) -> Option<FileInfo> {
+    let info = FileInfo {
+        name: files::safe_name(name),
+        size,
+        blob: unb64_array(blob)?,
+        key: unb64_array(key)?,
+        chunks,
+        sha256: unb64_array(sha256)?,
+    };
+    let expected = size.div_ceil(files::CHUNK as u64);
+    (size > 0 && size <= files::MAX_FILE as u64 && u64::from(chunks) == expected).then_some(info)
+}
+
+fn file_label(info: &FileInfo) -> String {
+    format!("📎 {} ({})", info.name, files::size_label(info.size))
+}
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -42,6 +99,7 @@ pub struct Line {
     pub text: String,
     pub time: String,
     pub voice: Option<Voice>,
+    pub file: Option<Arc<FileInfo>>,
     pub expires_at: Option<Instant>,
     pub msg_id: Option<u64>,
     reference: Option<u64>,
@@ -136,6 +194,10 @@ pub struct Chat {
     in_flight: HashMap<u64, (AccountId, String, u64)>,
     refreshed: HashMap<AccountId, Instant>,
     pub my_devices: Vec<String>,
+    uploads: Vec<Upload>,
+    downloads: Vec<Download>,
+    chunk_retry: Vec<ClientMsg>,
+    pub download_dir: PathBuf,
     next_ref: u64,
 }
 
@@ -192,6 +254,10 @@ impl Chat {
             in_flight: HashMap::new(),
             refreshed: HashMap::new(),
             my_devices: Vec::new(),
+            uploads: Vec::new(),
+            downloads: Vec::new(),
+            chunk_retry: Vec::new(),
+            download_dir: files::default_download_dir(),
             next_ref: 1,
         })
     }
@@ -266,6 +332,7 @@ impl Chat {
             text: text.into(),
             time: now(),
             voice: None,
+            file: None,
             expires_at: None,
             msg_id: None,
             reference: None,
@@ -399,6 +466,9 @@ impl Chat {
                 });
             }
             ServerMsg::KeysLow { .. } => self.publish_keys(),
+            ServerMsg::ChunkStored { blob, index } => self.on_chunk_stored(&blob, index),
+            ServerMsg::Chunk { blob, index, data } => self.on_chunk(&blob, index, &data),
+            ServerMsg::ChunkError { blob, index, code } => self.on_chunk_error(blob, index, code),
             ServerMsg::Stream { data } => {
                 if matches!(self.call, CallState::Active(_)) && self.media_in.len() < 256 {
                     self.media_in.push(data);
@@ -553,8 +623,26 @@ impl Chat {
             return;
         }
         let index = self.add_contact(to, to.to_string());
+        let mut file = None;
         let (text, voice, expires) = match *message {
             Content::Text { body, expires, .. } => (body, None, expires),
+            Content::File {
+                name,
+                size,
+                blob,
+                key,
+                chunks,
+                sha256,
+                expires,
+                ..
+            } => match file_info(&name, size, &blob, &key, chunks, &sha256) {
+                Some(info) => {
+                    let text = format!("{} · /save", file_label(&info));
+                    file = Some(Arc::new(info));
+                    (text, None, expires)
+                }
+                None => return,
+            },
             Content::Voice {
                 clip,
                 millis,
@@ -593,6 +681,7 @@ impl Chat {
             text,
             time: now(),
             voice,
+            file,
             expires_at: expiry(expires),
             msg_id: None,
             reference: None,
@@ -632,6 +721,7 @@ impl Chat {
                 }
                 self.heard.insert(from, Instant::now());
                 let mut voice = None;
+                let mut file = None;
                 let mut msg_id = None;
                 let (text, expires) = match incoming.content {
                     Content::Sent { .. } | Content::Device => {
@@ -681,6 +771,24 @@ impl Chat {
                         msg_id = id;
                         (body, expires)
                     }
+                    Content::File {
+                        name,
+                        size,
+                        blob,
+                        key,
+                        chunks,
+                        sha256,
+                        expires,
+                        id,
+                    } => match file_info(&name, size, &blob, &key, chunks, &sha256) {
+                        Some(info) => {
+                            msg_id = id;
+                            let text = format!("{} · /save", file_label(&info));
+                            file = Some(Arc::new(info));
+                            (text, expires)
+                        }
+                        None => ("an unreadable file".into(), expires),
+                    },
                     Content::Voice {
                         clip,
                         millis,
@@ -703,6 +811,7 @@ impl Chat {
                     text,
                     time: now(),
                     voice,
+                    file,
                     expires_at: expiry(expires),
                     msg_id: None,
                     reference: None,
@@ -891,6 +1000,7 @@ impl Chat {
             text,
             time: now(),
             voice,
+            file: None,
             expires_at,
             msg_id: Some(msg_id),
             reference: Some(reference),
@@ -953,6 +1063,8 @@ impl Chat {
                 self.quit = true;
             }
             "devices" => self.cmd_devices(),
+            "send" | "file" => self.cmd_send(rest),
+            "save" => self.cmd_save(),
             "unlink" => self.cmd_unlink(rest),
             "help" => self.system_here(HELP),
             "play" => self.cmd_play(),
@@ -1078,6 +1190,264 @@ impl Chat {
         if self.crypto.has_session(&to, device) {
             self.send_to_device(to, device, 0, &content);
             self.save();
+        }
+    }
+
+    fn cmd_send(&mut self, rest: &str) {
+        let Some(to) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        let path = rest.trim().trim_matches('"');
+        if path.is_empty() {
+            self.notice = Some("Usage: /send <path to a file> (up to 25 MB)".into());
+            return;
+        }
+        let path = match (path.strip_prefix("~/"), dirs::home_dir()) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(path),
+        };
+        let data = match std::fs::metadata(&path) {
+            Ok(m) if m.len() > files::MAX_FILE as u64 => {
+                self.notice = Some("Files are limited to 25 MB.".into());
+                return;
+            }
+            Ok(_) => match std::fs::read(&path) {
+                Ok(d) => Zeroizing::new(d),
+                Err(e) => {
+                    self.notice = Some(format!("Can't read that file: {e}"));
+                    return;
+                }
+            },
+            Err(e) => {
+                self.notice = Some(format!("Can't read that file: {e}"));
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Some((info, chunks)) = files::encrypt(&name, &data) else {
+            self.notice = Some("That file is empty.".into());
+            return;
+        };
+        let info = Arc::new(info);
+        let line_ref = self.next_ref;
+        self.next_ref += 1;
+        let id = rand::random();
+        let expires = self.timer_of(&to);
+        self.lines.entry(to).or_default().push(Line {
+            kind: LineKind::Pending,
+            text: format!("{} · uploading", file_label(&info)),
+            time: now(),
+            voice: None,
+            file: Some(info.clone()),
+            expires_at: expiry(expires),
+            msg_id: Some(id),
+            reference: Some(line_ref),
+        });
+        let content = file_content(&info, expires, id);
+        self.uploads.push(Upload {
+            to,
+            line_ref,
+            info,
+            chunks: chunks.iter().map(|c| b64(c)).collect(),
+            next: 0,
+            stored: 0,
+            content,
+        });
+        let last = self.uploads.len() - 1;
+        for _ in 0..CHUNK_WINDOW {
+            self.upload_next(last);
+        }
+    }
+
+    fn upload_next(&mut self, i: usize) {
+        let u = &mut self.uploads[i];
+        if u.next < u.chunks.len() {
+            let msg = ClientMsg::PutChunk {
+                blob: b64(&u.info.blob),
+                index: u.next as u32,
+                total: u.info.chunks,
+                data: u.chunks[u.next].clone(),
+            };
+            u.next += 1;
+            self.outbox.push(msg);
+        }
+    }
+
+    fn set_line_text(&mut self, contact: AccountId, line_ref: u64, text: String) {
+        let lines = self.lines.get_mut(&contact).into_iter().flatten();
+        if let Some(line) = lines.rev().find(|l| l.reference == Some(line_ref)) {
+            line.text = text;
+        }
+    }
+
+    fn on_chunk_stored(&mut self, blob: &str, index: u32) {
+        let Some(i) = self.uploads.iter().position(|u| b64(&u.info.blob) == blob) else {
+            return;
+        };
+        if index as usize >= self.uploads[i].next {
+            return;
+        }
+        self.uploads[i].stored += 1;
+        let (to, line_ref, stored, total) = {
+            let u = &self.uploads[i];
+            (u.to, u.line_ref, u.stored, u.chunks.len())
+        };
+        if stored < total {
+            let label = file_label(&self.uploads[i].info);
+            self.set_line_text(
+                to,
+                line_ref,
+                format!("{label} · uploading {}%", stored * 100 / total),
+            );
+            self.upload_next(i);
+            return;
+        }
+        let upload = self.uploads.remove(i);
+        self.set_line_text(to, line_ref, file_label(&upload.info));
+        self.deliver(to, line_ref, upload.content.clone());
+        self.sync(to, upload.content);
+    }
+
+    fn cmd_save(&mut self) {
+        let Some(id) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        let info = self
+            .lines
+            .get(&id)
+            .and_then(|l| l.iter().rev().find_map(|l| l.file.clone()));
+        let Some(info) = info else {
+            self.notice = Some("No file in this conversation.".into());
+            return;
+        };
+        if self.downloads.iter().any(|d| d.info.blob == info.blob) {
+            self.notice = Some("Already downloading that file.".into());
+            return;
+        }
+        self.notice = Some(format!("Downloading {}…", info.name));
+        self.downloads.push(Download {
+            parts: vec![None; info.chunks as usize],
+            info,
+            next: 0,
+            got: 0,
+        });
+        let last = self.downloads.len() - 1;
+        for _ in 0..CHUNK_WINDOW {
+            self.download_next(last);
+        }
+    }
+
+    fn download_next(&mut self, i: usize) {
+        let d = &mut self.downloads[i];
+        if d.next < d.parts.len() {
+            let msg = ClientMsg::GetChunk {
+                blob: b64(&d.info.blob),
+                index: d.next as u32,
+            };
+            d.next += 1;
+            self.outbox.push(msg);
+        }
+    }
+
+    fn on_chunk(&mut self, blob: &str, index: u32, data: &str) {
+        let Some(i) = self
+            .downloads
+            .iter()
+            .position(|d| b64(&d.info.blob) == blob)
+        else {
+            return;
+        };
+        let plain = unb64(data)
+            .and_then(|bytes| files::decrypt_chunk(&self.downloads[i].info, index, &bytes));
+        let d = &mut self.downloads[i];
+        match (plain, d.parts.get_mut(index as usize)) {
+            (Some(plain), Some(slot)) if slot.is_none() => {
+                *slot = Some(plain);
+                d.got += 1;
+            }
+            (None, _) => {
+                let d = self.downloads.remove(i);
+                self.notice = Some(format!(
+                    "{} was damaged in transit and wasn't saved.",
+                    d.info.name
+                ));
+                return;
+            }
+            _ => return,
+        }
+        if d.got < d.parts.len() {
+            self.notice = Some(format!(
+                "Downloading {}… {}%",
+                d.info.name,
+                d.got * 100 / d.parts.len()
+            ));
+            self.download_next(i);
+            return;
+        }
+        let d = self.downloads.remove(i);
+        let parts: Vec<Vec<u8>> = d.parts.into_iter().flatten().collect();
+        self.notice = Some(match files::assemble(&d.info, parts) {
+            Some(data) => match files::save(&self.download_dir, &d.info.name, &data) {
+                Ok(path) => format!("Saved {}", path.display()),
+                Err(e) => format!("Couldn't save {}: {e}", d.info.name),
+            },
+            None => format!(
+                "{} doesn't match what was sent and wasn't saved.",
+                d.info.name
+            ),
+        });
+    }
+
+    fn on_chunk_error(&mut self, blob: String, index: u32, code: ErrorCode) {
+        if code == ErrorCode::RateLimited {
+            let upload = self.uploads.iter().find(|u| b64(&u.info.blob) == blob);
+            let retry = match upload {
+                Some(u) => u
+                    .chunks
+                    .get(index as usize)
+                    .map(|data| ClientMsg::PutChunk {
+                        blob: blob.clone(),
+                        index,
+                        total: u.info.chunks,
+                        data: data.clone(),
+                    }),
+                None => Some(ClientMsg::GetChunk { blob, index }),
+            };
+            self.chunk_retry.extend(retry);
+            return;
+        }
+        if let Some(i) = self.uploads.iter().position(|u| b64(&u.info.blob) == blob) {
+            let u = self.uploads.remove(i);
+            self.fail_line(u.to, u.line_ref);
+            self.set_line_text(
+                u.to,
+                u.line_ref,
+                format!("{} · upload failed", file_label(&u.info)),
+            );
+            self.notice = Some(match code {
+                ErrorCode::StorageFull => {
+                    "The relay has no room for files right now. Try again later.".into()
+                }
+                other => format!("The relay refused the file ({other:?})."),
+            });
+        } else if let Some(i) = self
+            .downloads
+            .iter()
+            .position(|d| b64(&d.info.blob) == blob)
+        {
+            let d = self.downloads.remove(i);
+            self.notice = Some(match code {
+                ErrorCode::NotFound => format!(
+                    "{} is no longer on the relay. Files expire after 72 hours.",
+                    d.info.name
+                ),
+                other => format!("Couldn't download {} ({other:?}).", d.info.name),
+            });
         }
     }
 
@@ -1319,8 +1689,11 @@ impl Chat {
         self.system(peer, format!("You {}", timer_sentence(secs)));
     }
 
-    /// Removes expired messages and gives up on calls nobody answered.
+    /// Removes expired messages, retries rate-limited file chunks and gives up on calls nobody
+    /// answered.
     pub fn tick(&mut self) {
+        let retry: Vec<ClientMsg> = self.chunk_retry.drain(..).collect();
+        self.outbox.extend(retry);
         let now = Instant::now();
         for lines in self.lines.values_mut() {
             lines.retain(|l| l.expires_at.is_none_or(|t| t > now));
@@ -1387,7 +1760,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /send <path> (a file, up to 25 MB) · /save (the last file) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;

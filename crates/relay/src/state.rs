@@ -1,5 +1,6 @@
 //! The relay's memory: key bundles, mailboxes and who is online, per device.
 
+use crate::blobs::Blobs;
 use dlm_proto::{AccountId, Bundle, ErrorCode, OneTimeKey, ServerMsg, MAX_DEVICES};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -13,6 +14,8 @@ pub struct Limits {
     pub mailbox_ttl: Duration,
     pub mailbox_max: usize,
     pub bundle_ttl: Duration,
+    pub file_ttl: Duration,
+    pub file_memory: usize,
 }
 
 impl Default for Limits {
@@ -21,6 +24,8 @@ impl Default for Limits {
             mailbox_ttl: Duration::from_secs(72 * 3600),
             mailbox_max: 1000,
             bundle_ttl: Duration::from_secs(30 * 24 * 3600),
+            file_ttl: Duration::from_secs(72 * 3600),
+            file_memory: 1024 * 1024 * 1024,
         }
     }
 }
@@ -79,6 +84,7 @@ impl Inner {
 
 pub struct Relay {
     inner: Mutex<Inner>,
+    pub blobs: Blobs,
     pub limits: Limits,
 }
 
@@ -86,6 +92,7 @@ impl Relay {
     pub fn new(limits: Limits) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
+            blobs: Blobs::new(limits.file_ttl, limits.file_memory),
             limits,
         }
     }

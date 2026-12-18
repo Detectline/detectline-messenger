@@ -35,6 +35,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Panic key.** `Ctrl+X` wipes the screen, drops every message and key from memory, disconnects and locks the app in one keystroke.
 - **Several devices.** Log in with the same account key on up to five machines. Messages reach all of them, and what you send from one shows up on the others.
+- **Files.** `/send` any file up to 25 MB. It's encrypted on your machine, waits in the relay's memory for up to 72 hours, and only the recipient gets the key.
 - **Voice messages.** Hold a thought for up to 15 seconds and send it, encrypted like everything else and encoded at a constant bit rate so packet sizes don't follow your speech.
 - **Voice masking.** `/voicemask deep`, `high` or `robot` changes how you sound in voice messages and calls before anything leaves your machine.
 - **Voice calls.** Live calls go through the relay (and Tor), never peer to peer, so neither side learns the other's IP address. Audio is sent in fixed-size packets at a fixed rate, silence included.
@@ -122,6 +123,8 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 | `Enter`                    | Send the message                                                                         |
 | `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                      |
 | `/play`                    | Play the last voice message in the conversation                                          |
+| `/send <path>`             | Send a file (up to 25 MB)                                                                |
+| `/save`                    | Download the last file in the conversation to `Downloads/Detectline`                     |
 | `/call` / `/answer`        | Call the open contact / answer an incoming call                                          |
 | `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w`    |
 | `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                             |
@@ -188,6 +191,13 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 - Calls ring on every device. The first one to answer takes the call and the others stop ringing.
 - `/devices` lists your other devices and `/unlink <number>` removes one from the relay, for example a lost laptop. In `--ephemeral` mode the device removes itself when you `/quit`, and `/burn` does the same.
 
+### Files
+
+- `/send <path>` reads the file, encrypts it with a fresh random 256-bit key in 32 KiB chunks (XChaCha20-Poly1305; each chunk's nonce and associated data bind it to its position, so chunks can't be reordered or swapped), and uploads the chunks to the relay under a random 128-bit ID.
+- When every chunk is stored, the client sends an ordinary end-to-end encrypted message with the file name, size, chunk count, SHA-256 hash, ID and key. Only someone who can read that message can find or decrypt the file.
+- `/save` downloads the chunks, checks every one and the SHA-256 of the whole file, and writes it to `Downloads/Detectline`. It never overwrites an existing file, and the name is cleaned so it can't point anywhere else.
+- Uploads and downloads go over the anonymous connection. The relay holds opaque chunks, doesn't know who uploaded or fetched them, and keeps them in memory only, for 72 hours (`--file-ttl-hours`), within a total memory budget (`--file-memory-mib`, 1 GiB by default). Chunks aren't deleted on download, so every device of every recipient can fetch the file.
+
 ### Calls
 
 - The caller sends a random 256-bit call key and call ID inside an end-to-end encrypted Olm message. Offers older than a minute are treated as missed calls.
@@ -218,6 +228,7 @@ The relay sends a random 32-byte challenge. The client signs it together with it
 
 - Holds key bundles and mailboxes in memory only. Restarting it erases everything.
 - Forwards call audio and typing indicators only to connected accounts and never stores them.
+- Keeps encrypted file chunks in memory for up to 72 hours, within a fixed memory budget. When it's full, new uploads are refused until older files expire.
 - Delivers a message immediately if the recipient's device is connected, otherwise keeps the encrypted envelope for up to 72 hours (at most 1,000 per device) and deletes it as soon as it's delivered.
 - Accepts bundle fetches and messages from connections that never log in. It knows where a message goes, not where it came from.
 - Logs no IP addresses, account IDs or message metadata. Only aggregate counters are kept.
@@ -264,6 +275,7 @@ No tool protects everything. Know the limits before you rely on it:
 - **Your voice can give you away.** Calls and voice messages hide your network identity. `/voicemask` makes casual recognition much harder, but a pitch shift can be partly undone by someone who knows what they're doing, and your accent, words and way of speaking stay the same. If your voice must not be recognized, type instead.
 - **Call timing is visible.** The relay can see that a call is happening between two connected accounts and how long it lasts, but not what's said.
 - **A decoy isn't magic.** Someone who copies your vault file before and after you use it can see which slot changed. Your contacts' clients also know who you really talk to, and the relay can see that messages arrive for you that the open vault never picks up.
+- **File sizes show.** The relay sees how many chunks a file has, so it knows its approximate size, and anyone with the file ID can download the encrypted chunks.
 - **Not independently audited.** vodozemac has been audited; this application has not.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and how to report a vulnerability.

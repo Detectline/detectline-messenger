@@ -1,5 +1,6 @@
 //! `dlm-relay`: the relay server for Detectline Messenger.
 
+pub mod blobs;
 mod conn;
 pub mod onion;
 pub mod state;
@@ -30,6 +31,7 @@ impl Server {
             loop {
                 tick.tick().await;
                 sweeper.sweep();
+                sweeper.blobs.sweep();
             }
         });
         Self {

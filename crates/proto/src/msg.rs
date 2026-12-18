@@ -74,6 +74,17 @@ pub enum ClientMsg {
         device: String,
         data: String,
     },
+    /// One encrypted chunk of a file, kept in memory until it expires.
+    PutChunk {
+        blob: String,
+        index: u32,
+        total: u32,
+        data: String,
+    },
+    GetChunk {
+        blob: String,
+        index: u32,
+    },
     Ping,
 }
 
@@ -87,6 +98,8 @@ pub enum ErrorCode {
     TooLarge,
     UnsupportedVersion,
     UnknownDevice,
+    NotFound,
+    StorageFull,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +134,20 @@ pub enum ServerMsg {
     },
     Live {
         ciphertext: String,
+    },
+    ChunkStored {
+        blob: String,
+        index: u32,
+    },
+    Chunk {
+        blob: String,
+        index: u32,
+        data: String,
+    },
+    ChunkError {
+        blob: String,
+        index: u32,
+        code: ErrorCode,
     },
     Pong,
 }

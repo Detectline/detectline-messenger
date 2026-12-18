@@ -370,3 +370,48 @@ async fn one_account_on_two_devices() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn files_go_through_the_relay_encrypted() {
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice_id, bob_id) = (alice.identity.id, bob.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..1_000_000u32).map(|i| (i * 7 + i / 3) as u8).collect();
+    let path = dir.path().join("plans.bin");
+    std::fs::write(&path, &data).unwrap();
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit(&format!("/send {}", path.display()));
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[1].chat
+            .lines
+            .get(&alice_id)
+            .is_some_and(|l| l.iter().any(|l| l.file.is_some()))
+    })
+    .await;
+    assert!(alice.chat.lines[&bob_id]
+        .iter()
+        .any(|l| l.file.is_some() && l.kind != LineKind::Failed));
+
+    let downloads = tempfile::tempdir().unwrap();
+    bob.chat.download_dir = downloads.path().to_path_buf();
+    bob.chat.select(0);
+    bob.chat.submit("/save");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[1].chat
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Saved"))
+    })
+    .await;
+    let saved = std::fs::read(downloads.path().join("plans.bin")).unwrap();
+    assert_eq!(saved, data);
+}
