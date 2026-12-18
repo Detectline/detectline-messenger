@@ -87,6 +87,17 @@ pub enum Content {
     },
     /// Introduces a new device to the account's other devices.
     Device,
+    /// A group's name and members, sent to everyone in it when someone joins or leaves.
+    GroupUpdate {
+        group: AccountId,
+        name: String,
+        members: Vec<AccountId>,
+    },
+    /// A message in a group, encrypted separately for each member.
+    GroupMessage {
+        group: AccountId,
+        message: Box<Content>,
+    },
 }
 
 impl Content {

@@ -65,6 +65,65 @@ fn file_info(
     (size > 0 && size <= files::MAX_FILE as u64 && u64::from(chunks) == expected).then_some(info)
 }
 
+/// The parts of a text, voice or file message that end up on screen.
+struct Shown {
+    text: String,
+    voice: Option<Voice>,
+    file: Option<Arc<FileInfo>>,
+    expires: Option<u32>,
+    id: Option<u64>,
+}
+
+fn shown(content: Content) -> Option<Shown> {
+    let blank = |text: &str, expires, id| Shown {
+        text: text.into(),
+        voice: None,
+        file: None,
+        expires,
+        id,
+    };
+    Some(match content {
+        Content::Text { body, expires, id } => Shown {
+            text: body,
+            ..blank("", expires, id)
+        },
+        Content::Voice {
+            clip,
+            millis,
+            expires,
+            id,
+        } => match unb64(&clip) {
+            Some(clip) if millis <= MAX_CLIP_MS + 1000 => Shown {
+                text: voice_label(millis),
+                voice: Some(Voice {
+                    clip: Arc::new(clip),
+                    millis,
+                }),
+                ..blank("", expires, id)
+            },
+            _ => blank("an unreadable voice message", expires, id),
+        },
+        Content::File {
+            name,
+            size,
+            blob,
+            key,
+            chunks,
+            sha256,
+            expires,
+            id,
+        } => match file_info(&name, size, &blob, &key, chunks, &sha256) {
+            Some(info) => Shown {
+                text: format!("{} · /save", file_label(&info)),
+                file: Some(Arc::new(info)),
+                ..blank("", expires, id)
+            },
+            None => blank("an unreadable file", expires, id),
+        },
+        _ => return None,
+    })
+}
+
 fn file_label(info: &FileInfo) -> String {
     format!("📎 {} ({})", info.name, files::size_label(info.size))
 }
@@ -100,6 +159,8 @@ pub struct Line {
     pub time: String,
     pub voice: Option<Voice>,
     pub file: Option<Arc<FileInfo>>,
+    /// Who wrote a received line in a group conversation.
+    pub from: Option<AccountId>,
     pub expires_at: Option<Instant>,
     pub msg_id: Option<u64>,
     reference: Option<u64>,
@@ -194,6 +255,7 @@ pub struct Chat {
     in_flight: HashMap<u64, (AccountId, String, u64)>,
     refreshed: HashMap<AccountId, Instant>,
     pub my_devices: Vec<String>,
+    line_conv: HashMap<u64, AccountId>,
     uploads: Vec<Upload>,
     downloads: Vec<Download>,
     chunk_retry: Vec<ClientMsg>,
@@ -254,6 +316,7 @@ impl Chat {
             in_flight: HashMap::new(),
             refreshed: HashMap::new(),
             my_devices: Vec::new(),
+            line_conv: HashMap::new(),
             uploads: Vec::new(),
             downloads: Vec::new(),
             chunk_retry: Vec::new(),
@@ -333,6 +396,7 @@ impl Chat {
             time: now(),
             voice: None,
             file: None,
+            from: None,
             expires_at: None,
             msg_id: None,
             reference: None,
@@ -381,6 +445,7 @@ impl Chat {
             identity_key: None,
             devices: Vec::new(),
             timer: None,
+            members: None,
         });
         self.save();
         self.contacts.len() - 1
@@ -485,7 +550,8 @@ impl Chat {
         let Some((contact, _, line_ref)) = self.in_flight.remove(&reference) else {
             return;
         };
-        let lines = self.lines.get_mut(&contact).into_iter().flatten();
+        let conv = self.line_conv.get(&line_ref).copied().unwrap_or(contact);
+        let lines = self.lines.get_mut(&conv).into_iter().flatten();
         if let Some(line) = lines.rev().find(|l| l.reference == Some(line_ref)) {
             let upgrade = match kind {
                 LineKind::Sent => matches!(line.kind, LineKind::Pending | LineKind::Failed),
@@ -498,7 +564,8 @@ impl Chat {
     }
 
     fn fail_line(&mut self, contact: AccountId, line_ref: u64) {
-        let lines = self.lines.get_mut(&contact).into_iter().flatten();
+        let conv = self.line_conv.get(&line_ref).copied().unwrap_or(contact);
+        let lines = self.lines.get_mut(&conv).into_iter().flatten();
         if let Some(line) = lines.rev().find(|l| l.reference == Some(line_ref)) {
             if line.kind == LineKind::Pending {
                 line.kind = LineKind::Failed;
@@ -616,73 +683,55 @@ impl Chat {
     }
 
     fn on_own(&mut self, content: Content) {
-        let Content::Sent { to, message } = content else {
-            return;
-        };
-        if to == self.identity.id {
-            return;
-        }
-        let index = self.add_contact(to, to.to_string());
-        let mut file = None;
-        let (text, voice, expires) = match *message {
-            Content::Text { body, expires, .. } => (body, None, expires),
-            Content::File {
+        match content {
+            Content::GroupUpdate {
+                group,
                 name,
-                size,
-                blob,
-                key,
-                chunks,
-                sha256,
-                expires,
-                ..
-            } => match file_info(&name, size, &blob, &key, chunks, &sha256) {
-                Some(info) => {
-                    let text = format!("{} · /save", file_label(&info));
-                    file = Some(Arc::new(info));
-                    (text, None, expires)
-                }
-                None => return,
-            },
-            Content::Voice {
-                clip,
-                millis,
-                expires,
-                ..
-            } => match unb64(&clip) {
-                Some(clip) if millis <= MAX_CLIP_MS + 1000 => (
-                    voice_label(millis),
-                    Some(Voice {
-                        clip: Arc::new(clip),
-                        millis,
-                    }),
-                    expires,
-                ),
-                _ => return,
-            },
-            Content::Timer { secs } => {
-                let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
-                self.contacts[index].timer = secs;
-                self.system(to, format!("You {}", timer_sentence(secs)));
-                return;
-            }
-            Content::CallAnswer { call } | Content::CallEnd { call } => {
-                if let CallState::Incoming(info) = &self.call {
-                    if info.peer == to && b64(&info.call_id) == call {
-                        self.call = CallState::Idle;
-                        self.system(to, "Handled on another device.");
+                members,
+            } => self.on_group_update(self.identity.id, group, name, members),
+            Content::GroupMessage { group, message } => {
+                if self.members_of(&group).is_some() {
+                    if let Some(m) = shown(*message) {
+                        self.push_line(group, LineKind::Sent, m, None);
                     }
                 }
-                return;
             }
-            _ => return,
-        };
-        self.lines.entry(to).or_default().push(Line {
-            kind: LineKind::Sent,
-            text,
+            Content::Sent { to, message } if to != self.identity.id => {
+                let index = self.add_contact(to, to.to_string());
+                match *message {
+                    Content::Timer { secs } => {
+                        let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
+                        self.contacts[index].timer = secs;
+                        self.system(to, format!("You {}", timer_sentence(secs)));
+                    }
+                    Content::CallAnswer { call } | Content::CallEnd { call } => {
+                        if let CallState::Incoming(info) = &self.call {
+                            if info.peer == to && b64(&info.call_id) == call {
+                                self.call = CallState::Idle;
+                                self.system(to, "Handled on another device.");
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(m) = shown(other) {
+                            self.push_line(to, LineKind::Sent, m, None);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_line(&mut self, conv: AccountId, kind: LineKind, m: Shown, from: Option<AccountId>) {
+        self.lines.entry(conv).or_default().push(Line {
+            kind,
+            text: m.text,
             time: now(),
-            voice,
-            file,
-            expires_at: expiry(expires),
+            voice: m.voice,
+            file: m.file,
+            from,
+            expires_at: expiry(m.expires),
             msg_id: None,
             reference: None,
         });
@@ -691,153 +740,355 @@ impl Chat {
     /// Returns false for a message no session here can open. It stays on the relay, since it
     /// may belong to this account's other vault, and expires there if nobody picks it up.
     fn receive(&mut self, ciphertext: &str) -> bool {
-        match self.crypto.decrypt(&self.identity, ciphertext) {
-            Ok(incoming) => {
-                let from = incoming.from;
-                let device = incoming.curve_key;
-                if from == self.identity.id {
-                    if !self.my_devices.contains(&device) {
-                        self.my_devices.push(device);
-                    }
-                    self.on_own(incoming.content);
-                    self.save();
-                    return true;
-                }
-                let index = self.add_contact(from, "New contact".into());
-                let contact = &mut self.contacts[index];
-                contact.identity_key = Some(incoming.identity_key);
-                let name = contact.name.clone();
-                if !contact.devices.contains(&device) {
-                    let had = !contact.devices.is_empty();
-                    contact.devices.push(device.clone());
-                    if had {
-                        self.system(
-                            from,
-                            format!(
-                                "{name} added a new device. Its keys are signed by their account."
-                            ),
-                        );
-                    }
-                }
-                self.heard.insert(from, Instant::now());
-                let mut voice = None;
-                let mut file = None;
-                let mut msg_id = None;
-                let (text, expires) = match incoming.content {
-                    Content::Sent { .. } | Content::Device => {
-                        self.save();
-                        return true;
-                    }
-                    Content::CallOffer { call, key, sent_at } => {
-                        self.on_call_offer(from, &device, &call, &key, sent_at);
-                        self.save();
-                        return true;
-                    }
-                    Content::CallAnswer { call } => {
-                        self.on_call_answer(from, &device, &call);
-                        self.save();
-                        return true;
-                    }
-                    Content::CallEnd { call } => {
-                        self.on_call_end(from, &call);
-                        self.save();
-                        return true;
-                    }
-                    Content::Timer { secs } => {
-                        let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
-                        self.contacts[index].timer = secs;
-                        self.system(from, format!("{name} {}", timer_sentence(secs)));
-                        self.save();
-                        return true;
-                    }
-                    Content::Typing => {
-                        self.typing_until
-                            .insert(from, Instant::now() + TYPING_SHOWN);
-                        self.save();
-                        return true;
-                    }
-                    Content::Read { ids } => {
-                        for line in self.lines.get_mut(&from).into_iter().flatten() {
-                            if matches!(line.kind, LineKind::Sent | LineKind::Pending)
-                                && line.msg_id.is_some_and(|m| ids.contains(&m))
-                            {
-                                line.kind = LineKind::Read;
-                            }
-                        }
-                        self.save();
-                        return true;
-                    }
-                    Content::Text { body, expires, id } => {
-                        msg_id = id;
-                        (body, expires)
-                    }
-                    Content::File {
-                        name,
-                        size,
-                        blob,
-                        key,
-                        chunks,
-                        sha256,
-                        expires,
-                        id,
-                    } => match file_info(&name, size, &blob, &key, chunks, &sha256) {
-                        Some(info) => {
-                            msg_id = id;
-                            let text = format!("{} · /save", file_label(&info));
-                            file = Some(Arc::new(info));
-                            (text, expires)
-                        }
-                        None => ("an unreadable file".into(), expires),
-                    },
-                    Content::Voice {
-                        clip,
-                        millis,
-                        expires,
-                        id,
-                    } => match unb64(&clip) {
-                        Some(clip) if millis <= MAX_CLIP_MS + 1000 => {
-                            voice = Some(Voice {
-                                clip: Arc::new(clip),
-                                millis,
-                            });
-                            msg_id = id;
-                            (voice_label(millis), expires)
-                        }
-                        _ => ("an unreadable voice message".into(), expires),
-                    },
-                };
-                self.lines.entry(incoming.from).or_default().push(Line {
-                    kind: LineKind::Received,
-                    text,
-                    time: now(),
-                    voice,
-                    file,
-                    expires_at: expiry(expires),
-                    msg_id: None,
-                    reference: None,
-                });
-                self.typing_until.remove(&from);
-                if let Some(m) = msg_id {
-                    self.unreceipted.entry(from).or_default().push(m);
-                }
-                if self.current().map(|c| c.id) == Some(from) {
-                    self.send_receipts(from);
-                } else {
-                    *self.unread.entry(from).or_default() += 1;
-                }
-                self.save();
-                true
-            }
+        let incoming = match self.crypto.decrypt(&self.identity, ciphertext) {
+            Ok(incoming) => incoming,
             Err(CryptoError::Impostor) => {
                 self.notice = Some("Dropped a message whose sender didn't match its keys.".into());
-                true
+                return true;
             }
-            Err(CryptoError::Undecryptable) => false,
+            Err(CryptoError::Undecryptable) => return false,
             Err(_) => {
                 self.notice = Some("A malformed message was dropped.".into());
-                true
+                return true;
+            }
+        };
+        let from = incoming.from;
+        let device = incoming.curve_key;
+        if from == self.identity.id {
+            if !self.my_devices.contains(&device) {
+                self.my_devices.push(device);
+            }
+            self.on_own(incoming.content);
+            self.save();
+            return true;
+        }
+        let index = self.add_contact(from, "New contact".into());
+        let contact = &mut self.contacts[index];
+        contact.identity_key = Some(incoming.identity_key);
+        let name = contact.name.clone();
+        if !contact.devices.contains(&device) {
+            let had = !contact.devices.is_empty();
+            contact.devices.push(device.clone());
+            if had {
+                self.system(
+                    from,
+                    format!("{name} added a new device. Its keys are signed by their account."),
+                );
             }
         }
+        self.heard.insert(from, Instant::now());
+        match incoming.content {
+            Content::Sent { .. } | Content::Device => {}
+            Content::CallOffer { call, key, sent_at } => {
+                self.on_call_offer(from, &device, &call, &key, sent_at)
+            }
+            Content::CallAnswer { call } => self.on_call_answer(from, &device, &call),
+            Content::CallEnd { call } => self.on_call_end(from, &call),
+            Content::Timer { secs } => {
+                let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
+                self.contacts[index].timer = secs;
+                self.system(from, format!("{name} {}", timer_sentence(secs)));
+            }
+            Content::Typing => {
+                self.typing_until
+                    .insert(from, Instant::now() + TYPING_SHOWN);
+            }
+            Content::Read { ids } => {
+                for line in self.lines.get_mut(&from).into_iter().flatten() {
+                    if matches!(line.kind, LineKind::Sent | LineKind::Pending)
+                        && line.msg_id.is_some_and(|m| ids.contains(&m))
+                    {
+                        line.kind = LineKind::Read;
+                    }
+                }
+            }
+            Content::GroupUpdate {
+                group,
+                name,
+                members,
+            } => self.on_group_update(from, group, name, members),
+            Content::GroupMessage { group, message } => {
+                let member = self.members_of(&group).is_some_and(|m| m.contains(&from));
+                if let (true, Some(m)) = (member, shown(*message)) {
+                    self.push_line(group, LineKind::Received, m, Some(from));
+                    if self.current().map(|c| c.id) != Some(group) {
+                        *self.unread.entry(group).or_default() += 1;
+                    }
+                }
+            }
+            other => {
+                if let Some(m) = shown(other) {
+                    let id = m.id;
+                    self.push_line(from, LineKind::Received, m, None);
+                    self.typing_until.remove(&from);
+                    if let Some(id) = id {
+                        self.unreceipted.entry(from).or_default().push(id);
+                    }
+                    if self.current().map(|c| c.id) == Some(from) {
+                        self.send_receipts(from);
+                    } else {
+                        *self.unread.entry(from).or_default() += 1;
+                    }
+                }
+            }
+        }
+        self.save();
+        true
+    }
+
+    pub fn members_of(&self, conv: &AccountId) -> Option<&Vec<AccountId>> {
+        self.contact_index(conv)
+            .and_then(|i| self.contacts[i].members.as_ref())
+    }
+
+    pub fn is_group(&self, conv: &AccountId) -> bool {
+        self.members_of(conv).is_some()
+    }
+
+    pub fn display_name(&self, id: &AccountId) -> String {
+        if *id == self.identity.id {
+            return "You".into();
+        }
+        self.name_of(id)
+    }
+
+    /// Sends to a contact, or to every member of a group, and copies it to this account's
+    /// other devices.
+    fn send_to_conversation(&mut self, conv: AccountId, line_ref: u64, content: Content) {
+        let me = self.identity.id;
+        match self.members_of(&conv).cloned() {
+            Some(members) => {
+                let wrapped = Content::GroupMessage {
+                    group: conv,
+                    message: Box::new(content),
+                };
+                for m in members.into_iter().filter(|m| *m != me) {
+                    self.deliver(m, line_ref, wrapped.clone());
+                }
+                self.deliver(me, 0, wrapped);
+            }
+            None => {
+                self.deliver(conv, line_ref, content.clone());
+                self.sync(conv, content);
+            }
+        }
+    }
+
+    fn announce_group(&mut self, group: AccountId, to: &[AccountId]) {
+        let Some(i) = self.contact_index(&group) else {
+            return;
+        };
+        let update = Content::GroupUpdate {
+            group,
+            name: self.contacts[i].name.clone(),
+            members: self.contacts[i].members.clone().unwrap_or_default(),
+        };
+        let me = self.identity.id;
+        for m in to.iter().filter(|m| **m != me) {
+            self.deliver(*m, 0, update.clone());
+        }
+        self.deliver(me, 0, update);
+    }
+
+    /// Anyone in a group can add people. Nobody can remove anyone but themselves.
+    fn on_group_update(
+        &mut self,
+        from: AccountId,
+        group: AccountId,
+        name: String,
+        members: Vec<AccountId>,
+    ) {
+        let me = self.identity.id;
+        let members: Vec<AccountId> = members.into_iter().take(MAX_GROUP).collect();
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME_CHARS)
+            .collect();
+        let Some(index) = self.contact_index(&group) else {
+            if members.contains(&me) && from != me && self.contact_index(&group).is_none() {
+                self.contacts.push(Contact {
+                    id: group,
+                    name: if name.is_empty() {
+                        "Group".into()
+                    } else {
+                        name.clone()
+                    },
+                    verified: false,
+                    identity_key: None,
+                    devices: Vec::new(),
+                    timer: None,
+                    members: Some(members.clone()),
+                });
+                for m in &members {
+                    if *m != me {
+                        self.add_contact(*m, m.to_string());
+                    }
+                }
+                let who = self.display_name(&from);
+                self.system(group, format!("{who} added you to {name}."));
+                *self.unread.entry(group).or_default() += 1;
+            } else if from == me && members.contains(&me) {
+                self.contacts.push(Contact {
+                    id: group,
+                    name,
+                    verified: false,
+                    identity_key: None,
+                    devices: Vec::new(),
+                    timer: None,
+                    members: Some(members),
+                });
+            }
+            return;
+        };
+        let Some(current) = self.contacts[index].members.clone() else {
+            return;
+        };
+        if from != me && !current.contains(&from) {
+            return;
+        }
+        let mut updated = current.clone();
+        for m in &members {
+            if !updated.contains(m) && updated.len() < MAX_GROUP {
+                updated.push(*m);
+            }
+        }
+        let left = !members.contains(&from);
+        if left {
+            updated.retain(|m| *m != from);
+        }
+        if from == me && left {
+            self.contacts.remove(index);
+            self.lines.remove(&group);
+            self.selected = self.selected.min(self.contacts.len().saturating_sub(1));
+            return;
+        }
+        let who = self.display_name(&from);
+        for m in updated.iter().filter(|m| !current.contains(m)) {
+            if *m != me {
+                self.add_contact(*m, m.to_string());
+            }
+            let added = self.display_name(m);
+            self.system(group, format!("{who} added {added}."));
+        }
+        if left {
+            self.system(group, format!("{who} left the group."));
+        }
+        if let Some(i) = self.contact_index(&group) {
+            self.contacts[i].members = Some(updated);
+        }
+    }
+
+    fn cmd_group(&mut self, rest: &str) {
+        let name: String = rest
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME_CHARS)
+            .collect();
+        if name.trim().is_empty() {
+            self.notice = Some("Usage: /group <name>".into());
+            return;
+        }
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+        let group = AccountId::from_identity_key(&seed);
+        self.contacts.push(Contact {
+            id: group,
+            name: name.clone(),
+            verified: false,
+            identity_key: None,
+            devices: Vec::new(),
+            timer: None,
+            members: Some(vec![self.identity.id]),
+        });
+        let index = self.contacts.len() - 1;
+        self.select(index);
+        self.announce_group(group, &[]);
+        self.system(
+            group,
+            format!("Created {name}. Add people with /invite <account ID>."),
+        );
+        self.save();
+    }
+
+    fn cmd_invite(&mut self, rest: &str) {
+        let Some(group) = self.current().map(|c| c.id).filter(|g| self.is_group(g)) else {
+            self.notice = Some("Open a group first, or create one with /group <name>.".into());
+            return;
+        };
+        let id: AccountId = match rest.replace(['-', ' '], "").parse() {
+            Ok(id) => id,
+            Err(e) => {
+                self.notice = Some(format!("That isn't an account ID: {e}."));
+                return;
+            }
+        };
+        let mut members = self.members_of(&group).cloned().unwrap_or_default();
+        if members.contains(&id) {
+            self.notice = Some("Already in the group.".into());
+            return;
+        }
+        if members.len() >= MAX_GROUP {
+            self.notice = Some(format!("Groups are limited to {MAX_GROUP} people."));
+            return;
+        }
+        let before = members.clone();
+        members.push(id);
+        self.add_contact(id, id.to_string());
+        if let Some(i) = self.contact_index(&group) {
+            self.contacts[i].members = Some(members.clone());
+        }
+        self.announce_group(group, &members);
+        let added = self.display_name(&id);
+        self.system(group, format!("You added {added}."));
+        if before.len() == 1 {
+            self.system(
+                group,
+                "Messages here are encrypted separately for each member.",
+            );
+        }
+        self.save();
+    }
+
+    fn cmd_members(&mut self) {
+        let Some(group) = self.current().map(|c| c.id).filter(|g| self.is_group(g)) else {
+            self.notice = Some("Open a group first.".into());
+            return;
+        };
+        let members = self.members_of(&group).cloned().unwrap_or_default();
+        let names: Vec<String> = members.iter().map(|m| self.display_name(m)).collect();
+        self.system(
+            group,
+            format!("{} members: {}", names.len(), names.join(", ")),
+        );
+    }
+
+    fn leave_group(&mut self, group: AccountId) {
+        let me = self.identity.id;
+        let Some(i) = self.contact_index(&group) else {
+            return;
+        };
+        let mut members = self.contacts[i].members.clone().unwrap_or_default();
+        let everyone = members.clone();
+        members.retain(|m| *m != me);
+        let name = self.contacts[i].name.clone();
+        let update = Content::GroupUpdate {
+            group,
+            name: name.clone(),
+            members,
+        };
+        for m in everyone {
+            if m != me {
+                self.deliver(m, 0, update.clone());
+            }
+        }
+        self.deliver(me, 0, update);
+        self.contacts.remove(i);
+        self.lines.remove(&group);
+        self.unread.remove(&group);
+        self.selected = self.selected.min(self.contacts.len().saturating_sub(1));
+        self.notice = Some(format!("You left {name}."));
+        self.save();
     }
 
     fn on_bundle(&mut self, id: AccountId, bundles: Vec<Bundle>) {
@@ -923,7 +1174,7 @@ impl Chat {
     /// Called on every keystroke in the message box. Sends at most one indicator every few
     /// seconds, and only to someone heard from recently, so it is almost never dropped.
     pub fn typing(&mut self) {
-        let Some(to) = self.current().map(|c| c.id) else {
+        let Some(to) = self.current().map(|c| c.id).filter(|c| !self.is_group(c)) else {
             return;
         };
         let now = Instant::now();
@@ -994,6 +1245,7 @@ impl Chat {
     ) {
         let reference = self.next_ref;
         self.next_ref += 1;
+        self.line_conv.insert(reference, to);
         let expires_at = expiry(self.timer_of(&to));
         self.lines.entry(to).or_default().push(Line {
             kind: LineKind::Pending,
@@ -1001,12 +1253,12 @@ impl Chat {
             time: now(),
             voice,
             file: None,
+            from: None,
             expires_at,
             msg_id: Some(msg_id),
             reference: Some(reference),
         });
-        self.deliver(to, reference, content.clone());
-        self.sync(to, content);
+        self.send_to_conversation(to, reference, content);
     }
 
     pub fn submit(&mut self, input: &str) {
@@ -1064,6 +1316,13 @@ impl Chat {
             }
             "devices" => self.cmd_devices(),
             "send" | "file" => self.cmd_send(rest),
+            "group" => self.cmd_group(rest),
+            "invite" => self.cmd_invite(rest),
+            "members" => self.cmd_members(),
+            "leave" => match self.current().map(|c| c.id).filter(|g| self.is_group(g)) {
+                Some(group) => self.leave_group(group),
+                None => self.notice = Some("Open a group first.".into()),
+            },
             "save" => self.cmd_save(),
             "unlink" => self.cmd_unlink(rest),
             "help" => self.system_here(HELP),
@@ -1154,6 +1413,10 @@ impl Chat {
         let Some(contact) = self.current().cloned() else {
             return;
         };
+        if contact.members.is_some() {
+            self.leave_group(contact.id);
+            return;
+        }
         self.contacts.remove(self.selected);
         self.crypto.forget(&contact.id);
         self.lines.remove(&contact.id);
@@ -1168,6 +1431,10 @@ impl Chat {
             self.notice = Some("Open a conversation first.".into());
             return;
         };
+        if contact.members.is_some() {
+            self.notice = Some("Verify people one by one, in their own conversations.".into());
+            return;
+        }
         let Some(theirs) = contact.identity_key.as_deref().and_then(unb64_array::<32>) else {
             self.system(
                 contact.id,
@@ -1235,6 +1502,7 @@ impl Chat {
         let info = Arc::new(info);
         let line_ref = self.next_ref;
         self.next_ref += 1;
+        self.line_conv.insert(line_ref, to);
         let id = rand::random();
         let expires = self.timer_of(&to);
         self.lines.entry(to).or_default().push(Line {
@@ -1243,6 +1511,7 @@ impl Chat {
             time: now(),
             voice: None,
             file: Some(info.clone()),
+            from: None,
             expires_at: expiry(expires),
             msg_id: Some(id),
             reference: Some(line_ref),
@@ -1308,8 +1577,7 @@ impl Chat {
         }
         let upload = self.uploads.remove(i);
         self.set_line_text(to, line_ref, file_label(&upload.info));
-        self.deliver(to, line_ref, upload.content.clone());
-        self.sync(to, upload.content);
+        self.send_to_conversation(to, line_ref, upload.content);
     }
 
     fn cmd_save(&mut self) {
@@ -1507,6 +1775,10 @@ impl Chat {
             self.notice = Some("Open a conversation first.".into());
             return;
         };
+        if self.is_group(&peer) {
+            self.notice = Some("Calls are one to one.".into());
+            return;
+        }
         if !matches!(self.call, CallState::Idle) {
             self.notice = Some("Already in a call. /hangup first.".into());
             return;
@@ -1677,6 +1949,22 @@ impl Chat {
             self.notice = Some("Open a conversation first.".into());
             return;
         };
+        if self.is_group(&peer) {
+            let Some(secs) = parse_timer(rest) else {
+                self.notice = Some("Usage: /timer off|30s|5m|1h|1d|1w".into());
+                return;
+            };
+            self.contacts[self.selected].timer = secs;
+            self.save();
+            self.system(
+                peer,
+                format!(
+                    "You {} (for the messages you send here)",
+                    timer_sentence(secs).trim_end_matches('.')
+                ),
+            );
+            return;
+        }
         let Some(secs) = parse_timer(rest) else {
             self.notice =
                 Some("Usage: /timer off|30s|5m|1h|1d|1w (between 5 seconds and 4 weeks)".into());
@@ -1760,7 +2048,9 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /send <path> (a file, up to 25 MB) · /save (the last file) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /send <path> (a file, up to 25 MB) · /save (the last file) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /group <name> · /invite <account ID> · /members · /leave · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
+
+pub const MAX_GROUP: usize = 50;
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
@@ -1978,5 +2268,31 @@ mod tests {
             ciphertext: "0:AAAA".into(),
         }));
         assert!(c.outbox.iter().any(|m| matches!(m, ClientMsg::Ack { .. })));
+    }
+
+    #[test]
+    fn group_members_can_add_but_only_remove_themselves() {
+        let mut c = chat();
+        let me = c.identity.id;
+        let (bob, carol, dave) = (
+            AccountKey::generate().identity().id,
+            AccountKey::generate().identity().id,
+            AccountKey::generate().identity().id,
+        );
+        let group = AccountKey::generate().identity().id;
+        c.on_group_update(dave, group, "Spam".into(), vec![dave]);
+        assert!(c.members_of(&group).is_none());
+        c.on_group_update(bob, group, "Team".into(), vec![bob, carol, me]);
+        assert_eq!(c.members_of(&group).unwrap().len(), 3);
+        c.on_group_update(bob, group, "Team".into(), vec![bob, me]);
+        assert!(c.members_of(&group).unwrap().contains(&carol));
+        c.on_group_update(dave, group, "Team".into(), vec![dave]);
+        assert!(!c.members_of(&group).unwrap().contains(&dave));
+        c.on_group_update(carol, group, "Team".into(), vec![bob, me, dave]);
+        let members = c.members_of(&group).unwrap();
+        assert!(!members.contains(&carol) && members.contains(&dave));
+        c.select(c.contact_index(&group).unwrap());
+        c.submit("/call");
+        assert!(c.notice.as_deref().unwrap().contains("one to one"));
     }
 }
