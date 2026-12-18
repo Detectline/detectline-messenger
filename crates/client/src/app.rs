@@ -1073,7 +1073,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
