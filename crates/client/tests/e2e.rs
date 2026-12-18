@@ -23,7 +23,7 @@ impl Peer {
             proxy: None,
             tor: dlm::tor::TorMode::Off,
         };
-        net::spawn(cfg, chat.identity.clone(), out_rx, ev_tx);
+        net::spawn(cfg, chat.identity.clone(), chat.device(), out_rx, ev_tx);
         Self {
             chat,
             tx: Some(tx),
@@ -264,10 +264,12 @@ async fn call_signaling_and_media_through_the_relay() {
         .map(|i| vec![i as u8; PACKET_FRAME_BYTES])
         .collect();
     let data = alice_key.seal(7, &frames).unwrap();
-    alice
-        .chat
-        .outbox
-        .push(dlm_proto::ClientMsg::Stream { to: bob_id, data });
+    let device = bob.chat.device();
+    alice.chat.outbox.push(dlm_proto::ClientMsg::Stream {
+        to: bob_id,
+        device,
+        data,
+    });
     pump_until(&mut [&mut alice, &mut bob], |p| {
         !p[1].chat.media_in.is_empty()
     })
@@ -318,4 +320,53 @@ async fn read_receipts_and_typing() {
     .await;
     assert!(!alice.chat.is_typing(&bob_id));
     assert!(bob.chat.contacts.iter().any(|c| c.id == alice_id));
+}
+
+#[tokio::test]
+async fn one_account_on_two_devices() {
+    let url = relay().await;
+    let alice_key = AccountKey::generate();
+    let same_key = || Arc::new(AccountKey::parse(&alice_key.display()).unwrap().identity());
+    let laptop = Chat::open(same_key(), None).unwrap();
+    let alice_id = laptop.identity.id;
+    let mut laptop = Peer::start(&url, laptop);
+    pump_until(&mut [&mut laptop], |p| p[0].chat.status == Status::Online).await;
+    laptop.pump().await;
+
+    let mut phone = Peer::start(&url, Chat::open(same_key(), None).unwrap());
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob_id = bob.identity.id;
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut laptop, &mut phone, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+            && p[0].chat.my_devices.len() == 1
+            && p[1].chat.my_devices.len() == 1
+    })
+    .await;
+    assert_ne!(laptop.chat.device(), phone.chat.device());
+
+    bob.chat.submit(&format!("/add {alice_id} Alice"));
+    bob.chat.submit("hi both");
+    pump_until(&mut [&mut laptop, &mut phone, &mut bob], |p| {
+        received(&p[0].chat, &bob_id) == ["hi both"] && received(&p[1].chat, &bob_id) == ["hi both"]
+    })
+    .await;
+
+    laptop.chat.select(0);
+    laptop.chat.submit("from the laptop");
+    pump_until(&mut [&mut laptop, &mut phone, &mut bob], |p| {
+        received(&p[2].chat, &alice_id).contains(&"from the laptop".to_string())
+            && p[1].chat.lines[&bob_id]
+                .iter()
+                .any(|l| l.kind == LineKind::Sent && l.text == "from the laptop")
+    })
+    .await;
+    assert_eq!(bob.chat.contacts[0].devices.len(), 2);
+
+    laptop.chat.submit("/devices");
+    laptop.chat.submit("/unlink 1");
+    pump_until(&mut [&mut laptop, &mut phone, &mut bob], |p| {
+        p[0].chat.my_devices.is_empty()
+    })
+    .await;
 }

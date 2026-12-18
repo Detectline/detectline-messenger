@@ -5,7 +5,7 @@ use crate::id::AccountId;
 use crate::msg::Bundle;
 use ed25519_dalek::{Signature, VerifyingKey};
 
-const AUTH_CONTEXT: &[u8] = b"detectline-messenger/auth/v1";
+const AUTH_CONTEXT: &[u8] = b"detectline-messenger/auth/v2";
 const BUNDLE_CONTEXT: &[u8] = b"detectline-messenger/bundle/v1";
 const BINDING_CONTEXT: &[u8] = b"detectline-messenger/session-binding/v1";
 
@@ -19,8 +19,8 @@ pub enum SignError {
     BadSignature,
 }
 
-pub fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
-    [AUTH_CONTEXT, nonce].concat()
+pub fn auth_message(nonce: &[u8; 32], device: &[u8; 32]) -> Vec<u8> {
+    [AUTH_CONTEXT, nonce, device].concat()
 }
 
 pub fn bundle_message(
@@ -133,9 +133,9 @@ mod tests {
         let key = SigningKey::generate(&mut OsRng);
         let id = AccountId::from_identity_key(key.verifying_key().as_bytes());
         let nonce = [1u8; 32];
-        let auth_sig = b64(&key.sign(&auth_message(&nonce)).to_bytes());
+        let auth_sig = b64(&key.sign(&auth_message(&nonce, &nonce)).to_bytes());
         let pub_b64 = b64(key.verifying_key().as_bytes());
-        assert!(verify_identity(&id, &pub_b64, &auth_message(&nonce), &auth_sig).is_ok());
+        assert!(verify_identity(&id, &pub_b64, &auth_message(&nonce, &nonce), &auth_sig).is_ok());
         assert_eq!(
             verify_identity(&id, &pub_b64, &binding_message(&id, &nonce), &auth_sig),
             Err(SignError::BadSignature)

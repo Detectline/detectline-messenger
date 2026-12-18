@@ -183,7 +183,13 @@ async fn run(
                             }
                         };
                         let (tx, rx) = mpsc::channel(1024);
-                        net_task = Some(net::spawn(cfg.clone(), identity, rx, event_tx.clone()));
+                        net_task = Some(net::spawn(
+                            cfg.clone(),
+                            identity,
+                            chat.device(),
+                            rx,
+                            event_tx.clone(),
+                        ));
                         outbox = Some(tx);
                         ui.screen = Screen::Chat(Box::new(chat));
                     }
@@ -197,7 +203,13 @@ async fn run(
                             }
                         };
                         let (tx, rx) = mpsc::channel(1024);
-                        net_task = Some(net::spawn(cfg.clone(), identity, rx, event_tx.clone()));
+                        net_task = Some(net::spawn(
+                            cfg.clone(),
+                            identity,
+                            chat.device(),
+                            rx,
+                            event_tx.clone(),
+                        ));
                         outbox = Some(tx);
                         ui.screen = Screen::Chat(Box::new(chat));
                     }
@@ -225,7 +237,12 @@ async fn run(
             if running != wanted.as_ref().map(|i| i.call_id) {
                 engine = None;
                 if let (Some(info), Some(tx)) = (wanted, &outbox) {
-                    match CallEngine::start(info.peer, info.media_key(), tx.clone()) {
+                    match CallEngine::start(
+                        info.peer,
+                        info.device.clone().unwrap_or_default(),
+                        info.media_key(),
+                        tx.clone(),
+                    ) {
                         Ok(e) => engine = Some((info.call_id, e)),
                         Err(e) => {
                             chat.notice = Some(format!("Audio failed: {e}"));

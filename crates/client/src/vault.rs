@@ -51,7 +51,9 @@ pub struct Contact {
     pub verified: bool,
     #[serde(default)]
     pub identity_key: Option<String>,
-    pub curve_key: Option<String>,
+    /// The contact's devices: the Curve25519 keys of their Olm accounts.
+    #[serde(default)]
+    pub devices: Vec<String>,
     #[serde(default)]
     pub timer: Option<u32>,
 }
@@ -430,7 +432,7 @@ mod tests {
                 name: name.into(),
                 verified: true,
                 identity_key: None,
-                curve_key: None,
+                devices: vec![],
                 timer: None,
             }],
             settings: Settings::default(),

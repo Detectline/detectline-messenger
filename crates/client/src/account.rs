@@ -150,8 +150,14 @@ mod tests {
         assert_eq!(a.vault_key(), b.vault_key());
         assert_ne!(a.vault_key(), &a.identity_key_bytes());
         let nonce = [5u8; 32];
-        let sig = a.sign(&auth_message(&nonce));
-        assert!(verify_identity(&a.id, &a.identity_key(), &auth_message(&nonce), &sig).is_ok());
+        let sig = a.sign(&auth_message(&nonce, &nonce));
+        assert!(verify_identity(
+            &a.id,
+            &a.identity_key(),
+            &auth_message(&nonce, &nonce),
+            &sig
+        )
+        .is_ok());
     }
 
     #[test]

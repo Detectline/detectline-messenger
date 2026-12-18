@@ -10,6 +10,8 @@ use crate::voice::codec::MAX_CLIP_MS;
 use crate::voice::mask::VoiceMask;
 use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
+
+const DEVICE_REFRESH: Duration = Duration::from_secs(600);
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +71,8 @@ const OFFER_MAX_AGE_SECS: u64 = 60;
 #[derive(Clone)]
 pub struct CallInfo {
     pub peer: AccountId,
+    /// The peer's device on the call, once known.
+    pub device: Option<String>,
     pub call_id: [u8; 16],
     key: Zeroizing<[u8; 32]>,
     pub since: Instant,
@@ -129,7 +133,9 @@ pub struct Chat {
     heard: HashMap<AccountId, Instant>,
     unreceipted: HashMap<AccountId, Vec<u64>>,
     awaiting_bundle: HashSet<AccountId>,
-    in_flight: HashMap<u64, AccountId>,
+    in_flight: HashMap<u64, (AccountId, String, u64)>,
+    refreshed: HashMap<AccountId, Instant>,
+    pub my_devices: Vec<String>,
     next_ref: u64,
 }
 
@@ -184,8 +190,15 @@ impl Chat {
             unreceipted: HashMap::new(),
             awaiting_bundle: HashSet::new(),
             in_flight: HashMap::new(),
+            refreshed: HashMap::new(),
+            my_devices: Vec::new(),
             next_ref: 1,
         })
+    }
+
+    /// This device's name on the relay: the Curve25519 key of its Olm account.
+    pub fn device(&self) -> String {
+        self.crypto.curve_key()
     }
 
     pub fn ephemeral(&self) -> bool {
@@ -299,7 +312,7 @@ impl Chat {
             name,
             verified: false,
             identity_key: None,
-            curve_key: None,
+            devices: Vec::new(),
             timer: None,
         });
         self.save();
@@ -318,15 +331,22 @@ impl Chat {
                 self.status = Status::Online;
                 self.notice = None;
                 self.publish_keys();
+                let me = self.identity.id;
+                self.awaiting_bundle.insert(me);
                 for id in self.awaiting_bundle.clone() {
-                    self.outbox.push(ClientMsg::FetchBundle { account_id: id });
+                    let known = self.crypto.devices(&id);
+                    self.outbox.push(ClientMsg::FetchBundle {
+                        account_id: id,
+                        known,
+                    });
                 }
             }
             NetEvent::Offline(reason) => self.status = Status::Offline(reason),
             NetEvent::Replaced => {
                 self.status = Status::Replaced;
                 self.notice = Some(
-                    "This account logged in somewhere else. This window is disconnected.".into(),
+                    "This device's vault was opened somewhere else. This window is disconnected."
+                        .into(),
                 );
             }
             NetEvent::Message(msg) => self.on_server(msg),
@@ -349,8 +369,20 @@ impl Chat {
             ServerMsg::Live { ciphertext } => {
                 self.receive(&ciphertext);
             }
-            ServerMsg::Bundle { account_id, bundle } => self.on_bundle(account_id, bundle),
+            ServerMsg::Bundle {
+                account_id,
+                bundles,
+            } => self.on_bundle(account_id, bundles),
             ServerMsg::Accepted { reference } => self.mark(reference, LineKind::Sent),
+            ServerMsg::Error {
+                code: ErrorCode::UnknownDevice,
+                reference: Some(r),
+            } => {
+                if let Some((to, device, _)) = self.in_flight.get(&r).cloned() {
+                    self.drop_device(to, &device);
+                }
+                self.mark(r, LineKind::Failed);
+            }
             ServerMsg::Error { code, reference } => {
                 if let Some(r) = reference {
                     self.mark(r, LineKind::Failed);
@@ -380,16 +412,188 @@ impl Chat {
     }
 
     fn mark(&mut self, reference: u64, kind: LineKind) {
-        let Some(contact) = self.in_flight.remove(&reference) else {
+        let Some((contact, _, line_ref)) = self.in_flight.remove(&reference) else {
             return;
         };
         let lines = self.lines.get_mut(&contact).into_iter().flatten();
-        if let Some(line) = lines.rev().find(|l| l.reference == Some(reference)) {
-            if line.kind != LineKind::Read {
+        if let Some(line) = lines.rev().find(|l| l.reference == Some(line_ref)) {
+            let upgrade = match kind {
+                LineKind::Sent => matches!(line.kind, LineKind::Pending | LineKind::Failed),
+                _ => line.kind == LineKind::Pending,
+            };
+            if upgrade {
                 line.kind = kind;
             }
-            line.reference = None;
         }
+    }
+
+    fn fail_line(&mut self, contact: AccountId, line_ref: u64) {
+        let lines = self.lines.get_mut(&contact).into_iter().flatten();
+        if let Some(line) = lines.rev().find(|l| l.reference == Some(line_ref)) {
+            if line.kind == LineKind::Pending {
+                line.kind = LineKind::Failed;
+            }
+        }
+    }
+
+    fn devices_of(&self, id: &AccountId) -> Vec<String> {
+        if *id == self.identity.id {
+            self.my_devices.clone()
+        } else {
+            self.contact_index(id)
+                .map(|i| self.contacts[i].devices.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn set_devices(&mut self, id: AccountId, devices: Vec<String>) {
+        if id == self.identity.id {
+            self.my_devices = devices;
+        } else if let Some(i) = self.contact_index(&id) {
+            self.contacts[i].devices = devices;
+        }
+    }
+
+    fn drop_device(&mut self, id: AccountId, device: &str) {
+        self.crypto.forget_device(&id, device);
+        let mut devices = self.devices_of(&id);
+        devices.retain(|d| d != device);
+        self.set_devices(id, devices);
+        self.refreshed.remove(&id);
+    }
+
+    /// True when the device list is recent and there is a session with every device on it.
+    fn ready(&self, id: &AccountId) -> bool {
+        self.refreshed
+            .get(id)
+            .is_some_and(|t| t.elapsed() < DEVICE_REFRESH)
+            && self
+                .devices_of(id)
+                .iter()
+                .all(|d| self.crypto.has_session(id, d))
+    }
+
+    fn fetch(&mut self, id: AccountId) {
+        if self.awaiting_bundle.insert(id) {
+            let known = self.crypto.devices(&id);
+            self.outbox.push(ClientMsg::FetchBundle {
+                account_id: id,
+                known,
+            });
+        }
+    }
+
+    /// Encrypts `content` for every device of `to`, fetching their device list first if needed.
+    /// `line_ref` ties the result back to a line on screen (0 for none).
+    fn deliver(&mut self, to: AccountId, line_ref: u64, content: Content) {
+        if self.ready(&to) {
+            self.send_now(to, line_ref, &content);
+            self.save();
+        } else {
+            self.pending
+                .entry(to)
+                .or_default()
+                .push((line_ref, content));
+            self.fetch(to);
+        }
+    }
+
+    fn send_now(&mut self, to: AccountId, line_ref: u64, content: &Content) {
+        for device in self.devices_of(&to) {
+            self.send_to_device(to, &device, line_ref, content);
+        }
+    }
+
+    fn send_to_device(&mut self, to: AccountId, device: &str, line_ref: u64, content: &Content) {
+        match self.crypto.encrypt(&self.identity, &to, device, content) {
+            Ok(ciphertext) => {
+                let reference = self.next_ref;
+                self.next_ref += 1;
+                self.in_flight
+                    .insert(reference, (to, device.to_string(), line_ref));
+                self.outbox.push(ClientMsg::Send {
+                    to,
+                    device: device.to_string(),
+                    reference,
+                    ciphertext,
+                });
+            }
+            Err(e) => {
+                self.fail_line(to, line_ref);
+                if to != self.identity.id {
+                    self.system(to, format!("Couldn't encrypt: {e}."));
+                }
+            }
+        }
+    }
+
+    /// Sends a copy of something sent to `to` to this account's other devices.
+    fn sync(&mut self, to: AccountId, content: Content) {
+        let me = self.identity.id;
+        if to != me {
+            self.deliver(
+                me,
+                0,
+                Content::Sent {
+                    to,
+                    message: Box::new(content),
+                },
+            );
+        }
+    }
+
+    fn on_own(&mut self, content: Content) {
+        let Content::Sent { to, message } = content else {
+            return;
+        };
+        if to == self.identity.id {
+            return;
+        }
+        let index = self.add_contact(to, to.to_string());
+        let (text, voice, expires) = match *message {
+            Content::Text { body, expires, .. } => (body, None, expires),
+            Content::Voice {
+                clip,
+                millis,
+                expires,
+                ..
+            } => match unb64(&clip) {
+                Some(clip) if millis <= MAX_CLIP_MS + 1000 => (
+                    voice_label(millis),
+                    Some(Voice {
+                        clip: Arc::new(clip),
+                        millis,
+                    }),
+                    expires,
+                ),
+                _ => return,
+            },
+            Content::Timer { secs } => {
+                let secs = secs.filter(|s| (MIN_TIMER..=MAX_TIMER).contains(s));
+                self.contacts[index].timer = secs;
+                self.system(to, format!("You {}", timer_sentence(secs)));
+                return;
+            }
+            Content::CallAnswer { call } | Content::CallEnd { call } => {
+                if let CallState::Incoming(info) = &self.call {
+                    if info.peer == to && b64(&info.call_id) == call {
+                        self.call = CallState::Idle;
+                        self.system(to, "Handled on another device.");
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.lines.entry(to).or_default().push(Line {
+            kind: LineKind::Sent,
+            text,
+            time: now(),
+            voice,
+            expires_at: expiry(expires),
+            msg_id: None,
+            reference: None,
+        });
     }
 
     /// Returns false for a message no session here can open. It stays on the relay, since it
@@ -397,30 +601,47 @@ impl Chat {
     fn receive(&mut self, ciphertext: &str) -> bool {
         match self.crypto.decrypt(ciphertext) {
             Ok(incoming) => {
-                let index = self.add_contact(incoming.from, "New contact".into());
+                let from = incoming.from;
+                let device = incoming.curve_key;
+                if from == self.identity.id {
+                    if !self.my_devices.contains(&device) {
+                        self.my_devices.push(device);
+                    }
+                    self.on_own(incoming.content);
+                    self.save();
+                    return true;
+                }
+                let index = self.add_contact(from, "New contact".into());
                 let contact = &mut self.contacts[index];
-                let new_device = contact
-                    .curve_key
-                    .as_ref()
-                    .is_some_and(|k| *k != incoming.curve_key);
-                contact.curve_key = Some(incoming.curve_key);
                 contact.identity_key = Some(incoming.identity_key);
                 let name = contact.name.clone();
-                if new_device {
-                    self.system(incoming.from, format!("{name} logged in on a new device. Its keys are signed by their account."));
+                if !contact.devices.contains(&device) {
+                    let had = !contact.devices.is_empty();
+                    contact.devices.push(device.clone());
+                    if had {
+                        self.system(
+                            from,
+                            format!(
+                                "{name} added a new device. Its keys are signed by their account."
+                            ),
+                        );
+                    }
                 }
-                let from = incoming.from;
                 self.heard.insert(from, Instant::now());
                 let mut voice = None;
                 let mut msg_id = None;
                 let (text, expires) = match incoming.content {
+                    Content::Sent { .. } | Content::Device => {
+                        self.save();
+                        return true;
+                    }
                     Content::CallOffer { call, key, sent_at } => {
-                        self.on_call_offer(from, &call, &key, sent_at);
+                        self.on_call_offer(from, &device, &call, &key, sent_at);
                         self.save();
                         return true;
                     }
                     Content::CallAnswer { call } => {
-                        self.on_call_answer(from, &call);
+                        self.on_call_answer(from, &device, &call);
                         self.save();
                         return true;
                     }
@@ -507,54 +728,67 @@ impl Chat {
         }
     }
 
-    fn on_bundle(&mut self, id: AccountId, bundle: Option<Bundle>) {
+    fn on_bundle(&mut self, id: AccountId, bundles: Vec<Bundle>) {
         self.awaiting_bundle.remove(&id);
         let waiting = self.pending.remove(&id).unwrap_or_default();
-        let started = match &bundle {
-            Some(b) => self.crypto.start_session(id, b).map_err(|e| e.to_string()),
-            None => Err("this account hasn't logged in yet; they need to open the app once".into()),
-        };
-        match started {
-            Ok(()) => {
-                let b = bundle.expect("started from a bundle");
-                if let Some(i) = self.contact_index(&id) {
-                    self.contacts[i].identity_key = Some(b.identity_key);
-                    self.contacts[i].curve_key = Some(b.curve_key);
-                }
-                for (reference, content) in waiting {
-                    self.encrypt_and_send(id, reference, &content);
-                }
-                self.save();
+        let me = self.identity.id;
+        let own = self.device();
+        let mut devices = Vec::new();
+        let mut new_own = Vec::new();
+        let mut identity_key = None;
+        for b in &bundles {
+            if !b.verify(&id) || (id == me && b.curve_key == own) {
+                continue;
             }
-            Err(reason) => {
-                for (reference, _) in waiting {
-                    self.in_flight.insert(reference, id);
-                    self.mark(reference, LineKind::Failed);
+            if !self.crypto.has_session(&id, &b.curve_key) {
+                if self.crypto.start_session(id, b).is_err() {
+                    continue;
+                }
+                if id == me {
+                    new_own.push(b.curve_key.clone());
+                }
+            }
+            identity_key = Some(b.identity_key.clone());
+            devices.push(b.curve_key.clone());
+        }
+        for d in self.crypto.devices(&id) {
+            if !devices.contains(&d) {
+                self.crypto.forget_device(&id, &d);
+            }
+        }
+        if id != me {
+            if devices.is_empty() {
+                self.refreshed.remove(&id);
+                for (line_ref, _) in waiting {
+                    self.fail_line(id, line_ref);
                 }
                 self.system(
                     id,
-                    format!("Couldn't start an encrypted session: {reason}."),
+                    "Couldn't start an encrypted session: this account hasn't logged in yet; they need to open the app once.",
+                );
+                return;
+            }
+            let before = self.devices_of(&id);
+            if !before.is_empty() && devices.iter().any(|d| !before.contains(d)) {
+                let name = self.name_of(&id);
+                self.system(
+                    id,
+                    format!("{name} added a new device. Its keys are signed by their account."),
                 );
             }
-        }
-    }
-
-    fn encrypt_and_send(&mut self, to: AccountId, reference: u64, content: &Content) {
-        match self.crypto.encrypt(&self.identity, &to, content) {
-            Ok(ciphertext) => {
-                self.in_flight.insert(reference, to);
-                self.outbox.push(ClientMsg::Send {
-                    to,
-                    reference,
-                    ciphertext,
-                });
-            }
-            Err(e) => {
-                self.in_flight.insert(reference, to);
-                self.mark(reference, LineKind::Failed);
-                self.system(to, format!("Couldn't encrypt: {e}."));
+            if let Some(i) = self.contact_index(&id) {
+                self.contacts[i].identity_key = identity_key;
             }
         }
+        self.set_devices(id, devices);
+        self.refreshed.insert(id, Instant::now());
+        for device in new_own {
+            self.send_to_device(me, &device, 0, &Content::Device);
+        }
+        for (line_ref, content) in waiting {
+            self.send_now(id, line_ref, &content);
+        }
+        self.save();
     }
 
     fn send_text(&mut self, to: AccountId, text: String) {
@@ -569,7 +803,7 @@ impl Chat {
 
     fn send_receipts(&mut self, from: AccountId) {
         let ids = self.unreceipted.remove(&from).unwrap_or_default();
-        if !ids.is_empty() && self.settings.receipts && self.crypto.has_session(&from) {
+        if !ids.is_empty() && self.settings.receipts && !self.crypto.devices(&from).is_empty() {
             self.send_signal(from, Content::Read { ids });
         }
     }
@@ -589,14 +823,24 @@ impl Chat {
             .typing_sent
             .get(&to)
             .is_none_or(|t| now.duration_since(*t) >= TYPING_EVERY);
-        if !self.settings.typing || !recent || !due || !self.crypto.has_session(&to) {
+        let devices = self.crypto.devices(&to);
+        if !self.settings.typing || !recent || !due || devices.is_empty() {
             return;
         }
         self.typing_sent.insert(to, now);
-        if let Ok(ciphertext) = self.crypto.encrypt(&self.identity, &to, &Content::Typing) {
-            self.outbox.push(ClientMsg::Live { to, ciphertext });
-            self.save();
+        for device in devices {
+            if let Ok(ciphertext) =
+                self.crypto
+                    .encrypt(&self.identity, &to, &device, &Content::Typing)
+            {
+                self.outbox.push(ClientMsg::Live {
+                    to,
+                    device,
+                    ciphertext,
+                });
+            }
         }
+        self.save();
     }
 
     pub fn is_typing(&self, id: &AccountId) -> bool {
@@ -648,18 +892,8 @@ impl Chat {
             msg_id: Some(msg_id),
             reference: Some(reference),
         });
-        if self.crypto.has_session(&to) {
-            self.encrypt_and_send(to, reference, &content);
-            self.save();
-        } else {
-            self.pending
-                .entry(to)
-                .or_default()
-                .push((reference, content));
-            if self.awaiting_bundle.insert(to) {
-                self.outbox.push(ClientMsg::FetchBundle { account_id: to });
-            }
-        }
+        self.deliver(to, reference, content.clone());
+        self.sync(to, content);
     }
 
     pub fn submit(&mut self, input: &str) {
@@ -706,9 +940,17 @@ impl Chat {
                     let _ = vault.burn();
                 }
                 self.vault = None;
+                self.forget_this_device();
                 self.quit = true;
             }
-            "quit" | "exit" => self.quit = true,
+            "quit" | "exit" => {
+                if self.ephemeral() {
+                    self.forget_this_device();
+                }
+                self.quit = true;
+            }
+            "devices" => self.cmd_devices(),
+            "unlink" => self.cmd_unlink(rest),
             "help" => self.system_here(HELP),
             "play" => self.cmd_play(),
             "call" => self.cmd_call(),
@@ -826,20 +1068,59 @@ impl Chat {
     }
 
     fn send_signal(&mut self, to: AccountId, content: Content) {
-        let reference = self.next_ref;
-        self.next_ref += 1;
-        if self.crypto.has_session(&to) {
-            self.encrypt_and_send(to, reference, &content);
+        self.deliver(to, 0, content);
+    }
+
+    fn send_signal_device(&mut self, to: AccountId, device: &str, content: Content) {
+        if self.crypto.has_session(&to, device) {
+            self.send_to_device(to, device, 0, &content);
             self.save();
-        } else {
-            self.pending
-                .entry(to)
-                .or_default()
-                .push((reference, content));
-            if self.awaiting_bundle.insert(to) {
-                self.outbox.push(ClientMsg::FetchBundle { account_id: to });
-            }
         }
+    }
+
+    fn forget_this_device(&mut self) {
+        let device = self.device();
+        self.outbox.push(ClientMsg::RemoveDevice { device });
+    }
+
+    fn cmd_devices(&mut self) {
+        let me = self.identity.id;
+        self.refreshed.remove(&me);
+        self.fetch(me);
+        let short = |d: &str| d.chars().take(8).collect::<String>();
+        let mut text = format!("This device: {}.", short(&self.device()));
+        if self.my_devices.is_empty() {
+            text.push_str(" No other devices.");
+        } else {
+            text.push_str(" Other devices:");
+            for (i, d) in self.my_devices.iter().enumerate() {
+                text.push_str(&format!(" {}) {}", i + 1, short(d)));
+            }
+            text.push_str(". /unlink <number> removes one.");
+        }
+        self.system_here(text);
+    }
+
+    fn cmd_unlink(&mut self, rest: &str) {
+        let me = self.identity.id;
+        let Some(device) = rest
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| self.my_devices.get(i).cloned())
+        else {
+            self.notice = Some("Usage: /unlink <number> (see /devices)".into());
+            return;
+        };
+        self.outbox.push(ClientMsg::RemoveDevice {
+            device: device.clone(),
+        });
+        self.drop_device(me, &device);
+        self.notice = Some(
+            "Device unlinked. Its keys are gone from the relay; it can log in again with the account key.".into(),
+        );
+        self.save();
     }
 
     fn name_of(&self, id: &AccountId) -> String {
@@ -860,6 +1141,7 @@ impl Chat {
         let media = MediaKey::random();
         let info = CallInfo {
             peer,
+            device: None,
             call_id: *media.call_id(),
             key: Zeroizing::new(*media.key_bytes()),
             since: Instant::now(),
@@ -881,11 +1163,13 @@ impl Chat {
         };
         let peer = info.peer;
         let call = b64(&info.call_id);
+        let device = info.device.clone().unwrap_or_default();
         self.call = CallState::Active(CallInfo {
             since: Instant::now(),
             ..info
         });
-        self.send_signal(peer, Content::CallAnswer { call });
+        self.send_signal_device(peer, &device, Content::CallAnswer { call: call.clone() });
+        self.sync(peer, Content::CallAnswer { call });
         self.system(
             peer,
             "Call connected. /mute toggles your microphone, /hangup ends the call.",
@@ -897,18 +1181,30 @@ impl Chat {
             self.notice = Some("No call to end.".into());
             return;
         };
+        let declined = matches!(self.call, CallState::Incoming(_));
         self.call = CallState::Idle;
         self.media_in.clear();
-        self.send_signal(
-            info.peer,
-            Content::CallEnd {
-                call: b64(&info.call_id),
-            },
-        );
+        let end = Content::CallEnd {
+            call: b64(&info.call_id),
+        };
+        match &info.device {
+            Some(d) => self.send_signal_device(info.peer, d, end.clone()),
+            None => self.send_signal(info.peer, end.clone()),
+        }
+        if declined {
+            self.sync(info.peer, end);
+        }
         self.system(info.peer, reason);
     }
 
-    fn on_call_offer(&mut self, from: AccountId, call: &str, key: &str, sent_at: u64) {
+    fn on_call_offer(
+        &mut self,
+        from: AccountId,
+        device: &str,
+        call: &str,
+        key: &str,
+        sent_at: u64,
+    ) {
         let (Some(call_id), Some(key)) = (unb64_array::<16>(call), unb64_array::<32>(key)) else {
             return;
         };
@@ -917,8 +1213,9 @@ impl Chat {
             return;
         }
         if !matches!(self.call, CallState::Idle) {
-            self.send_signal(
+            self.send_signal_device(
                 from,
+                device,
                 Content::CallEnd {
                     call: call.to_string(),
                 },
@@ -931,6 +1228,7 @@ impl Chat {
         }
         self.call = CallState::Incoming(CallInfo {
             peer: from,
+            device: Some(device.to_string()),
             call_id,
             key: Zeroizing::new(key),
             since: Instant::now(),
@@ -945,13 +1243,25 @@ impl Chat {
         ));
     }
 
-    fn on_call_answer(&mut self, from: AccountId, call: &str) {
+    fn on_call_answer(&mut self, from: AccountId, device: &str, call: &str) {
         if let CallState::Outgoing(info) = self.call.clone() {
             if info.peer == from && b64(&info.call_id) == call {
                 self.call = CallState::Active(CallInfo {
                     since: Instant::now(),
+                    device: Some(device.to_string()),
                     ..info
                 });
+                for other in self.devices_of(&from) {
+                    if other != device {
+                        self.send_signal_device(
+                            from,
+                            &other,
+                            Content::CallEnd {
+                                call: call.to_string(),
+                            },
+                        );
+                    }
+                }
                 self.system(
                     from,
                     "Call connected. /mute toggles your microphone, /hangup ends the call.",
@@ -1002,6 +1312,7 @@ impl Chat {
         self.contacts[self.selected].timer = secs;
         self.save();
         self.send_signal(peer, Content::Timer { secs });
+        self.sync(peer, Content::Timer { secs });
         self.system(peer, format!("You {}", timer_sentence(secs)));
     }
 
@@ -1073,7 +1384,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
 
 pub const MIN_TIMER: u32 = 5;
 pub const MAX_TIMER: u32 = 4 * 7 * 24 * 3600;
@@ -1164,12 +1475,14 @@ mod tests {
         let fetches = c
             .outbox
             .iter()
-            .filter(|m| matches!(m, ClientMsg::FetchBundle { .. }))
+            .filter(
+                |m| matches!(m, ClientMsg::FetchBundle { account_id, .. } if *account_id == other),
+            )
             .count();
         assert_eq!(fetches, 1);
         c.on_net(NetEvent::Message(ServerMsg::Bundle {
             account_id: other,
-            bundle: None,
+            bundles: vec![],
         }));
         let lines = &c.lines[&other];
         assert_eq!(
