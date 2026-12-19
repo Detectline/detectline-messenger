@@ -52,6 +52,15 @@ cargo test
 - In the description: what changed, why, how you tested it, and whether it changes the wire protocol or the vault format.
 - Code, comments, commit messages and UI text are in English.
 
+## Releases
+
+1. A maintainer merges `development` into `main` and tags the merge commit, for example `git tag v0.2.0 && git push origin v0.2.0`.
+2. The tag starts the release workflow (`.github/workflows/release.yml`). It's the only workflow in the repository and it never runs on pull requests.
+3. It builds `dlm` and `dlm-relay` for Linux, macOS and Windows with `scripts/build-release.sh`, writes `SHA256SUMS`, and creates a draft release with everything attached.
+4. Before publishing the draft, a maintainer runs `scripts/reproduce.sh` on the tag and checks that the Linux hashes match.
+
+Bump `version` in the root `Cargo.toml` before tagging.
+
 ## Security issues
 
 Don't open a public issue. See [SECURITY.md](SECURITY.md).

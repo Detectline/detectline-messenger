@@ -1,6 +1,6 @@
 //! Terminal screens: drawing and key handling.
 
-use crate::account::AccountKey;
+use crate::account::{AccountKey, Identity};
 use crate::app::{CallState, Chat, LineKind, Status, MAX_MESSAGE_CHARS};
 use crate::voice::audio::Recorder;
 use crate::voice::codec::{encode_clip, MAX_CLIP_MS};
@@ -13,6 +13,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
+use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -35,7 +36,25 @@ pub enum Screen {
         input: Zeroizing<String>,
         error: Option<String>,
     },
+    Unlock {
+        identity: Arc<Identity>,
+        input: Zeroizing<String>,
+        error: Option<String>,
+    },
     Chat(Box<Chat>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    Passphrase,
+    Decoy,
+}
+
+pub struct Prompt {
+    kind: PromptKind,
+    input: Zeroizing<String>,
+    first: Option<Zeroizing<String>>,
+    error: Option<String>,
 }
 
 pub struct Ui {
@@ -44,12 +63,15 @@ pub struct Ui {
     pub scroll: usize,
     pub relay: String,
     pub recording: Option<(Recorder, Instant)>,
+    pub prompt: Option<Prompt>,
 }
 
 pub enum Action {
     None,
     Quit,
     Login(AccountKey),
+    Unlock(Arc<Identity>, Zeroizing<String>),
+    Panic,
 }
 
 impl Ui {
@@ -60,6 +82,7 @@ impl Ui {
             scroll: 0,
             relay,
             recording: None,
+            prompt: None,
         }
     }
 
@@ -82,6 +105,15 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// Forgets everything: the open account, its messages, any recording or half-typed text.
+    pub fn lock(&mut self) {
+        self.recording = None;
+        self.prompt = None;
+        self.input.clear();
+        self.scroll = 0;
+        self.screen = Screen::Welcome { selected: 0 };
     }
 
     /// Sends the recording when it reaches the length limit.
@@ -109,7 +141,12 @@ impl Ui {
     fn paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         match &mut self.screen {
-            Screen::Login { input, .. } => input.push_str(&clean),
+            Screen::Login { input, .. } | Screen::Unlock { input, .. } => input.push_str(&clean),
+            Screen::Chat(_) if self.prompt.is_some() => {
+                if let Some(p) = &mut self.prompt {
+                    p.input.push_str(&clean);
+                }
+            }
             Screen::NewKey { typed, .. } => typed.push_str(&clean),
             Screen::Chat(_) => {
                 let room = MAX_MESSAGE_CHARS.saturating_sub(self.input.chars().count());
@@ -122,6 +159,9 @@ impl Ui {
     fn key(&mut self, key: KeyEvent) -> Action {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            return Action::Panic;
         }
         match &mut self.screen {
             Screen::Welcome { selected } => match key.code {
@@ -183,6 +223,48 @@ impl Ui {
                 },
                 _ => {}
             },
+            Screen::Unlock {
+                identity, input, ..
+            } => match key.code {
+                KeyCode::Esc => self.screen = Screen::Welcome { selected: 1 },
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Enter => {
+                    return Action::Unlock(identity.clone(), std::mem::take(input));
+                }
+                _ => {}
+            },
+            Screen::Chat(chat) if self.prompt.is_some() => {
+                let prompt = self.prompt.as_mut().expect("checked above");
+                match key.code {
+                    KeyCode::Esc => self.prompt = None,
+                    KeyCode::Backspace => {
+                        prompt.input.pop();
+                    }
+                    KeyCode::Char(c) => prompt.input.push(c),
+                    KeyCode::Enter => match prompt.first.take() {
+                        None => {
+                            prompt.first = Some(std::mem::take(&mut prompt.input));
+                            prompt.error = None;
+                        }
+                        Some(first) if *first == *prompt.input => {
+                            match prompt.kind {
+                                PromptKind::Passphrase => chat.change_passphrase(&first),
+                                PromptKind::Decoy => chat.create_decoy(&first),
+                            }
+                            self.prompt = None;
+                        }
+                        Some(_) => {
+                            prompt.input.clear();
+                            prompt.error =
+                                Some("They didn't match. Type the new passphrase again.".into());
+                        }
+                    },
+                    _ => {}
+                }
+            }
             Screen::Chat(_)
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.code == KeyCode::Char('r') =>
@@ -196,7 +278,25 @@ impl Ui {
                 KeyCode::Enter => {
                     let text = std::mem::take(&mut self.input);
                     chat.notice = None;
-                    chat.submit(&text);
+                    let kind = match text.trim() {
+                        "/passphrase" => Some(PromptKind::Passphrase),
+                        "/decoy" => Some(PromptKind::Decoy),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        if chat.ephemeral() {
+                            chat.notice = Some("There's no vault in ephemeral mode.".into());
+                        } else {
+                            self.prompt = Some(Prompt {
+                                kind,
+                                input: Zeroizing::new(String::new()),
+                                first: None,
+                                error: None,
+                            });
+                        }
+                    } else {
+                        chat.submit(&text);
+                    }
                     self.scroll = 0;
                 }
                 KeyCode::Backspace => {
@@ -217,7 +317,10 @@ impl Ui {
                 KeyCode::PageUp => self.scroll += 5,
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
                 KeyCode::Char(c) if self.input.chars().count() < MAX_MESSAGE_CHARS => {
-                    self.input.push(c)
+                    self.input.push(c);
+                    if !self.input.starts_with('/') {
+                        chat.typing();
+                    }
                 }
                 _ => {}
             },
@@ -230,7 +333,13 @@ impl Ui {
             Screen::Welcome { selected } => self.draw_welcome(f, *selected),
             Screen::NewKey { key, typed, error } => draw_new_key(f, key, typed, error.as_deref()),
             Screen::Login { input, error } => draw_login(f, input, error.as_deref()),
-            Screen::Chat(chat) => self.draw_chat(f, chat),
+            Screen::Unlock { input, error, .. } => draw_unlock(f, input, error.as_deref()),
+            Screen::Chat(chat) => {
+                self.draw_chat(f, chat);
+                if let Some(p) = &self.prompt {
+                    draw_prompt(f, p);
+                }
+            }
         }
     }
 
@@ -328,7 +437,7 @@ impl Ui {
             }
             (None, Some(n)) => Line::from(Span::styled(n.as_str(), Style::new().fg(ACCENT_2))),
             (None, None) => Line::from(Span::styled(
-                "Enter send · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+C quit",
+                "Enter send · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+X panic · Ctrl+C quit",
                 Style::new().fg(MUTED),
             )),
         };
@@ -363,12 +472,21 @@ impl Ui {
             );
             return;
         };
-        let mark = if contact.verified {
-            " ✓ verified"
-        } else {
-            " · not verified"
+        let mark = match &contact.members {
+            Some(m) => format!(" · group of {}", m.len()),
+            None if contact.verified => " ✓ verified".into(),
+            None => " · not verified".into(),
         };
-        let title = format!(" {}{} ", contact.name, mark);
+        let timer = contact
+            .timer
+            .map(|s| format!(" · ⏱ {}", crate::app::timer_label(s)))
+            .unwrap_or_default();
+        let typing = if chat.is_typing(&contact.id) {
+            " · typing…"
+        } else {
+            ""
+        };
+        let title = format!(" {}{}{}{} ", contact.name, mark, timer, typing);
         let mut lines = Vec::new();
         for l in chat.lines.get(&contact.id).into_iter().flatten() {
             let time = Span::styled(format!("{} ", l.time), Style::new().fg(MUTED));
@@ -383,7 +501,12 @@ impl Ui {
                 LineKind::Received => Line::from(vec![
                     time,
                     Span::styled(
-                        format!("{}: ", contact.name),
+                        format!(
+                            "{}: ",
+                            l.from
+                                .map(|f| chat.display_name(&f))
+                                .unwrap_or_else(|| contact.name.clone())
+                        ),
                         Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -399,6 +522,7 @@ impl Ui {
                     let (state, color) = match kind {
                         LineKind::Pending => (" …", MUTED),
                         LineKind::Failed => (" ✗ not sent", DANGER),
+                        LineKind::Read => (" ✓✓", OK),
                         _ => (" ✓", OK),
                     };
                     Line::from(vec![
@@ -555,6 +679,92 @@ fn draw_login(f: &mut Frame, input: &str, error: Option<&str>) {
     f.render_widget(Paragraph::new(lines).block(frame_block(" Log in ")), area);
 }
 
+fn draw_unlock(f: &mut Frame, input: &str, error: Option<&str>) {
+    let area = centered(f.area(), 70, 13);
+    f.render_widget(Clear, area);
+    let masked = "•".repeat(input.chars().count().min(60));
+    let mut lines = vec![
+        Line::default(),
+        brand(),
+        Line::default(),
+        Line::from("Vault passphrase").alignment(Alignment::Center),
+        Line::from(Span::styled(
+            "Press Enter if you didn't set one.",
+            Style::new().fg(MUTED),
+        ))
+        .alignment(Alignment::Center),
+        Line::default(),
+        Line::from(Span::styled(
+            if masked.is_empty() {
+                "…".to_string()
+            } else {
+                masked
+            },
+            Style::new().fg(ACCENT),
+        ))
+        .alignment(Alignment::Center),
+    ];
+    if let Some(e) = error {
+        lines.push(
+            Line::from(Span::styled(e, Style::new().fg(DANGER))).alignment(Alignment::Center),
+        );
+    }
+    lines.push(Line::default());
+    lines.push(hint("Enter unlock · Esc back"));
+    f.render_widget(Paragraph::new(lines).block(frame_block(" Unlock ")), area);
+}
+
+fn draw_prompt(f: &mut Frame, p: &Prompt) {
+    let area = centered(f.area(), 66, 11);
+    f.render_widget(Clear, area);
+    let (title, ask, note) = match (p.kind, p.first.is_none()) {
+        (PromptKind::Passphrase, true) => (
+            " Passphrase ",
+            "New vault passphrase (leave empty to remove it)",
+            "It's needed with your account key on this machine. It can't be recovered.",
+        ),
+        (PromptKind::Decoy, true) => (
+            " Decoy vault ",
+            "Passphrase for the decoy vault",
+            "Must differ from your real one. Replaces any decoy made before.",
+        ),
+        (_, false) => (
+            if p.kind == PromptKind::Decoy {
+                " Decoy vault "
+            } else {
+                " Passphrase "
+            },
+            "Type it again to confirm",
+            "",
+        ),
+    };
+    let masked = "•".repeat(p.input.chars().count().min(60));
+    let mut lines = vec![
+        Line::default(),
+        Line::from(ask).alignment(Alignment::Center),
+        Line::from(Span::styled(note, Style::new().fg(MUTED))).alignment(Alignment::Center),
+        Line::default(),
+        Line::from(Span::styled(
+            if masked.is_empty() {
+                "…".to_string()
+            } else {
+                masked
+            },
+            Style::new().fg(ACCENT),
+        ))
+        .alignment(Alignment::Center),
+    ];
+    if let Some(e) = &p.error {
+        lines.push(
+            Line::from(Span::styled(e.as_str(), Style::new().fg(DANGER)))
+                .alignment(Alignment::Center),
+        );
+    }
+    lines.push(Line::default());
+    lines.push(hint("Enter continue · Esc cancel"));
+    f.render_widget(Paragraph::new(lines).block(frame_block(title)), area);
+}
+
 fn top_bar(chat: &Chat) -> Line<'_> {
     let (status, color) = match &chat.status {
         Status::Online => ("● online".to_string(), OK),
@@ -617,7 +827,13 @@ fn draw_contacts(f: &mut Frame, chat: &Chat, area: Rect) {
         .iter()
         .map(|c| {
             let unread = chat.unread.get(&c.id).copied().unwrap_or(0);
-            let mut spans = vec![Span::raw(c.name.clone())];
+            let mut spans = match c.members {
+                Some(_) => vec![
+                    Span::styled("# ", Style::new().fg(ACCENT_2)),
+                    Span::raw(c.name.clone()),
+                ],
+                None => vec![Span::raw(c.name.clone())],
+            };
             if c.verified {
                 spans.push(Span::styled(" ✓", Style::new().fg(OK)));
             }
@@ -650,5 +866,23 @@ fn text_of(l: &crate::app::Line) -> String {
     match &l.voice {
         Some(_) => format!("♪ {} (/play)", l.text),
         None => l.text.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_key_locks_everything() {
+        let identity = Arc::new(AccountKey::generate().identity());
+        let mut ui = Ui::new("ws://127.0.0.1:1".into());
+        ui.screen = Screen::Chat(Box::new(Chat::open(identity, None).unwrap()));
+        ui.input = "half a secret".into();
+        let ctrl_x = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(ui.handle(ctrl_x), Action::Panic));
+        ui.lock();
+        assert!(matches!(ui.screen, Screen::Welcome { .. }));
+        assert!(ui.input.is_empty());
     }
 }

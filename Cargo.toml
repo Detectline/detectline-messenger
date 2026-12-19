@@ -4,7 +4,7 @@ members = ["crates/proto", "crates/relay", "crates/client"]
 exclude = ["crates/nym-bridge"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
@@ -28,6 +28,12 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-tungstenite = "0.30"
 zeroize = { version = "1", features = ["derive"] }
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = true

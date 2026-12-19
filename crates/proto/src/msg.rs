@@ -15,6 +15,8 @@ pub struct Bundle {
     pub identity_key: String,
     pub curve_key: String,
     pub signing_key: String,
+    /// The account's X25519 key for sealed envelopes. The same on every device.
+    pub seal_key: String,
     pub signature: String,
     #[serde(default)]
     pub one_time_keys: Vec<OneTimeKey>,
@@ -31,29 +33,57 @@ impl Bundle {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// `device` is the Curve25519 key of this device's Olm account, as in its bundle.
     Auth {
         account_id: AccountId,
         identity_key: String,
+        device: String,
         signature: String,
     },
     PublishBundle {
         bundle: Bundle,
     },
+    /// Every device's bundle. A one-time key is claimed for each device not listed in `known`.
     FetchBundle {
         account_id: AccountId,
+        #[serde(default)]
+        known: Vec<String>,
+    },
+    /// Removes one of your own devices: its bundle and its mailbox.
+    RemoveDevice {
+        device: String,
     },
     Send {
         to: AccountId,
+        device: String,
         reference: u64,
         ciphertext: String,
     },
     Ack {
         ids: Vec<u64>,
     },
+    /// An encrypted message for an online account only (typing indicators). Never stored.
+    Live {
+        to: AccountId,
+        device: String,
+        ciphertext: String,
+    },
     /// Real-time data (call audio) for an online account. Never stored; dropped if they're offline.
     Stream {
         to: AccountId,
+        device: String,
         data: String,
+    },
+    /// One encrypted chunk of a file, kept in memory until it expires.
+    PutChunk {
+        blob: String,
+        index: u32,
+        total: u32,
+        data: String,
+    },
+    GetChunk {
+        blob: String,
+        index: u32,
     },
     Ping,
 }
@@ -67,6 +97,9 @@ pub enum ErrorCode {
     MailboxFull,
     TooLarge,
     UnsupportedVersion,
+    UnknownDevice,
+    NotFound,
+    StorageFull,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,7 +112,7 @@ pub enum ServerMsg {
     AuthOk,
     Bundle {
         account_id: AccountId,
-        bundle: Option<Bundle>,
+        bundles: Vec<Bundle>,
     },
     Deliver {
         id: u64,
@@ -98,6 +131,23 @@ pub enum ServerMsg {
     },
     Stream {
         data: String,
+    },
+    Live {
+        ciphertext: String,
+    },
+    ChunkStored {
+        blob: String,
+        index: u32,
+    },
+    Chunk {
+        blob: String,
+        index: u32,
+        data: String,
+    },
+    ChunkError {
+        blob: String,
+        index: u32,
+        code: ErrorCode,
     },
     Pong,
 }

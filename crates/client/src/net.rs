@@ -112,28 +112,53 @@ fn tls_connector() -> Connector {
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
+/// Opens a WebSocket to the relay. `isolate` asks for a separate Tor circuit, so the anonymous
+/// connection can't be linked to the logged-in one by the path it takes.
 async fn open(
     cfg: &NetConfig,
     tor: Option<&Tor>,
+    isolate: bool,
 ) -> Result<WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, NetError> {
     let (host, port, tls) = target(&cfg.relay)?;
     let stream: Box<dyn Stream> = match (&cfg.proxy, tor) {
         (_, Some(tor)) => {
-            let s = tor
-                .client
-                .connect((host.as_str(), port))
-                .await
-                .map_err(|e| err(format!("tor: {e}")))?;
+            let s = if isolate {
+                tor.client
+                    .isolated_client()
+                    .connect((host.as_str(), port))
+                    .await
+            } else {
+                tor.client.connect((host.as_str(), port)).await
+            }
+            .map_err(|e| err(format!("tor: {e}")))?;
             Box::new(s)
         }
         (Some(proxy), None) => {
-            // The host name goes to the proxy unresolved, so DNS never leaves it.
-            let s = tokio_socks::tcp::Socks5Stream::connect(
-                proxy_addr(proxy)?.as_str(),
-                (host.as_str(), port),
-            )
-            .await
-            .map_err(|e| err(format!("proxy: {e}")))?;
+            // The host name goes to the proxy unresolved, so DNS never leaves it. Fresh random
+            // credentials make Tor (IsolateSOCKSAuth) put the anonymous connection on its own
+            // circuit; proxies that don't take credentials get a plain connection.
+            let addr = proxy_addr(proxy)?;
+            let target = (host.as_str(), port);
+            let isolated = if isolate {
+                let user = format!("{:016x}", rand::random::<u64>());
+                let pass = format!("{:016x}", rand::random::<u64>());
+                tokio_socks::tcp::Socks5Stream::connect_with_password(
+                    addr.as_str(),
+                    target,
+                    &user,
+                    &pass,
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let s = match isolated {
+                Some(s) => s,
+                None => tokio_socks::tcp::Socks5Stream::connect(addr.as_str(), target)
+                    .await
+                    .map_err(|e| err(format!("proxy: {e}")))?,
+            };
             Box::new(s.into_inner())
         }
         (None, None) => {
@@ -168,10 +193,11 @@ async fn session(
     cfg: &NetConfig,
     tor: Option<&Tor>,
     identity: &Identity,
+    device: &str,
     outbox: &mut mpsc::Receiver<ClientMsg>,
     events: &mpsc::Sender<NetEvent>,
 ) -> Result<(), NetError> {
-    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, open(cfg, tor))
+    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, open(cfg, tor, false))
         .await
         .map_err(|_| err("timed out"))??;
 
@@ -187,10 +213,12 @@ async fn session(
         )));
     }
     let nonce = unb64_array::<32>(&nonce).ok_or_else(|| err("bad challenge"))?;
+    let device_key = unb64_array::<32>(device).ok_or_else(|| err("bad device key"))?;
     let auth = ClientMsg::Auth {
         account_id: identity.id,
         identity_key: identity.identity_key(),
-        signature: identity.sign(&auth_message(&nonce)),
+        device: device.to_string(),
+        signature: identity.sign(&auth_message(&nonce, &device_key)),
     };
     write(&mut ws, &auth).await?;
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, read(&mut ws))
@@ -255,37 +283,144 @@ async fn write<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| err(e.to_string()))
 }
 
+/// The connection that never logs in. It carries everything that would tie you to the people
+/// you talk to: bundle fetches, sealed messages, typing indicators and call audio.
+async fn anonymous_session(
+    cfg: &NetConfig,
+    tor: Option<&Tor>,
+    outbox: &mut mpsc::Receiver<ClientMsg>,
+    events: &mpsc::Sender<NetEvent>,
+) -> Result<(), NetError> {
+    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, open(cfg, tor, true))
+        .await
+        .map_err(|_| err("timed out"))??;
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, read(&mut ws))
+        .await
+        .map_err(|_| err("timed out"))??;
+    if !matches!(first, ServerMsg::Challenge { version, .. } if version == PROTOCOL_VERSION) {
+        return Err(err("unexpected greeting"));
+    }
+    write(&mut ws, &ClientMsg::Ping).await?;
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            incoming = tokio::time::timeout(READ_TIMEOUT, read(&mut ws)) => {
+                let msg = incoming.map_err(|_| err("relay stopped answering"))??;
+                if matches!(msg, ServerMsg::Pong) {
+                    continue;
+                }
+                if events.send(NetEvent::Message(msg)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            out = outbox.recv() => match out {
+                Some(msg) => write(&mut ws, &msg).await?,
+                None => {
+                    let _ = ws.close(None).await;
+                    return Ok(());
+                }
+            },
+            _ = ping.tick() => write(&mut ws, &ClientMsg::Ping).await?,
+        }
+    }
+}
+
+fn is_anonymous(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::FetchBundle { .. }
+            | ClientMsg::Send { .. }
+            | ClientMsg::Live { .. }
+            | ClientMsg::Stream { .. }
+            | ClientMsg::PutChunk { .. }
+            | ClientMsg::GetChunk { .. }
+    )
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn start_tor(cfg: &NetConfig, events: &mpsc::Sender<NetEvent>) -> Option<Option<Arc<Tor>>> {
+    if cfg.tor == TorMode::Off {
+        return Some(None);
+    }
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        events.send(NetEvent::StartingTor).await.ok()?;
+        match crate::tor::bootstrap(&cfg.tor).await {
+            Ok(t) => return Some(t.map(Arc::new)),
+            Err(e) => {
+                events
+                    .send(NetEvent::Offline(format!("tor: {e}")))
+                    .await
+                    .ok()?;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+}
+
 pub fn spawn(
     cfg: NetConfig,
     identity: Arc<Identity>,
+    device: String,
     mut outbox: mpsc::Receiver<ClientMsg>,
     events: mpsc::Sender<NetEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(1);
-        let mut tor = None;
-        loop {
-            if cfg.tor != TorMode::Off && tor.is_none() {
-                let _ = events.send(NetEvent::StartingTor).await;
-                match crate::tor::bootstrap(&cfg.tor).await {
-                    Ok(t) => tor = t,
-                    Err(e) => {
-                        if events
-                            .send(NetEvent::Offline(format!("tor: {e}")))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
+        let Some(tor) = start_tor(&cfg, &events).await else {
+            return;
+        };
+        let (main_tx, mut main_rx) = mpsc::channel(1024);
+        let (anon_tx, mut anon_rx) = mpsc::channel(1024);
+        let _split = AbortOnDrop(tokio::spawn(async move {
+            while let Some(msg) = outbox.recv().await {
+                let tx = if is_anonymous(&msg) {
+                    &anon_tx
+                } else {
+                    &main_tx
+                };
+                if tx.send(msg).await.is_err() {
+                    return;
                 }
             }
+        }));
+        let _anonymous = {
+            let (cfg, tor, events) = (cfg.clone(), tor.clone(), events.clone());
+            AbortOnDrop(tokio::spawn(async move {
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    match anonymous_session(&cfg, tor.as_deref(), &mut anon_rx, &events).await {
+                        Ok(()) => return,
+                        Err(_) if events.is_closed() => return,
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }))
+        };
+        let mut backoff = Duration::from_secs(1);
+        loop {
             let _ = events.send(NetEvent::Connecting).await;
             let started = tokio::time::Instant::now();
-            match session(&cfg, tor.as_ref(), &identity, &mut outbox, &events).await {
+            match session(
+                &cfg,
+                tor.as_deref(),
+                &identity,
+                &device,
+                &mut main_rx,
+                &events,
+            )
+            .await
+            {
                 Ok(()) => return,
                 Err(e) => {
                     if events.send(NetEvent::Offline(e.to_string())).await.is_err() {
@@ -335,5 +470,24 @@ mod tests {
             "127.0.0.1:9050"
         );
         assert!(proxy_addr("http://127.0.0.1:8080").is_err());
+    }
+
+    #[test]
+    fn what_goes_over_the_anonymous_connection() {
+        let id: dlm_proto::AccountId = "0000000000000000".parse().unwrap();
+        assert!(is_anonymous(&ClientMsg::FetchBundle {
+            account_id: id,
+            known: vec![]
+        }));
+        assert!(is_anonymous(&ClientMsg::Send {
+            to: id,
+            device: String::new(),
+            reference: 1,
+            ciphertext: String::new()
+        }));
+        assert!(!is_anonymous(&ClientMsg::Ack { ids: vec![] }));
+        assert!(!is_anonymous(&ClientMsg::RemoveDevice {
+            device: String::new()
+        }));
     }
 }

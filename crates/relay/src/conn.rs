@@ -1,11 +1,11 @@
 //! One client connection: login, then requests until it closes.
 
-use crate::state::{Outgoing, Relay};
-use dlm_proto::encoding::b64;
+use crate::state::{Device, Outgoing, Relay};
+use dlm_proto::encoding::{b64, unb64, unb64_array};
 use dlm_proto::sign::{auth_message, verify_bundle, verify_identity};
 use dlm_proto::{
     decode_frame, encode_frame, AccountId, ClientMsg, ErrorCode, ServerMsg, MAX_CIPHERTEXT,
-    MAX_FRAME, MAX_ONE_TIME_KEYS, MAX_STREAM_DATA, PROTOCOL_VERSION,
+    MAX_DEVICES, MAX_FRAME, MAX_ONE_TIME_KEYS, MAX_STREAM_DATA, PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
@@ -25,6 +25,9 @@ const FETCH_COST: f64 = 5.0;
 
 const STREAM_PER_SEC: f64 = 30.0;
 const STREAM_BURST: f64 = 60.0;
+
+const CHUNK_PER_SEC: f64 = 40.0;
+const CHUNK_BURST: f64 = 80.0;
 
 struct RateLimit {
     tokens: f64,
@@ -100,13 +103,17 @@ where
         }))
         .await;
 
-    let mut account: Option<AccountId> = None;
+    let mut account: Option<Device> = None;
+    // A connection that never logs in may still fetch bundles and send. That is how clients send
+    // without the relay learning who they are. Once it has done so it can't log in.
+    let mut anonymous = false;
     let mut limit = RateLimit::new(RATE_PER_SEC, RATE_BURST);
     let mut stream_limit = RateLimit::new(STREAM_PER_SEC, STREAM_BURST);
+    let mut chunk_limit = RateLimit::new(CHUNK_PER_SEC, CHUNK_BURST);
     let opened = Instant::now();
 
     loop {
-        let timeout = if account.is_some() {
+        let timeout = if account.is_some() || anonymous {
             IDLE_TIMEOUT
         } else {
             LOGIN_TIMEOUT.saturating_sub(opened.elapsed())
@@ -133,12 +140,23 @@ where
         };
         let allowed = match msg {
             ClientMsg::Stream { .. } => stream_limit.take(1.0),
+            ClientMsg::PutChunk { .. } | ClientMsg::GetChunk { .. } => chunk_limit.take(1.0),
             _ => limit.take(cost),
         };
         if matches!(msg, ClientMsg::Stream { .. }) && !allowed {
             continue;
         }
         if !allowed {
+            if let ClientMsg::PutChunk { blob, index, .. } | ClientMsg::GetChunk { blob, index } =
+                msg
+            {
+                let _ = tx.try_send(Outgoing::Msg(ServerMsg::ChunkError {
+                    blob,
+                    index,
+                    code: ErrorCode::RateLimited,
+                }));
+                continue;
+            }
             let reference = match &msg {
                 ClientMsg::Send { reference, .. } => Some(*reference),
                 _ => None,
@@ -150,26 +168,47 @@ where
             continue;
         }
 
-        let reply = match (account, msg) {
+        let me: Option<AccountId> = account.as_ref().map(|d| d.0);
+        if me.is_none() && !matches!(msg, ClientMsg::Auth { .. }) {
+            anonymous = matches!(
+                msg,
+                ClientMsg::FetchBundle { .. }
+                    | ClientMsg::Send { .. }
+                    | ClientMsg::Live { .. }
+                    | ClientMsg::Stream { .. }
+                    | ClientMsg::PutChunk { .. }
+                    | ClientMsg::GetChunk { .. }
+                    | ClientMsg::Ping
+            ) || anonymous;
+        }
+        let reply = match (me, msg) {
+            (None, ClientMsg::Auth { .. }) if anonymous => Some(ServerMsg::Error {
+                code: ErrorCode::BadRequest,
+                reference: None,
+            }),
             (
                 None,
                 ClientMsg::Auth {
                     account_id,
                     identity_key,
+                    device,
                     signature,
                 },
             ) => {
-                if verify_identity(
-                    &account_id,
-                    &identity_key,
-                    &auth_message(&nonce),
-                    &signature,
-                )
-                .is_ok()
-                {
-                    account = Some(account_id);
+                let ok = unb64_array::<32>(&device).is_some_and(|d| {
+                    verify_identity(
+                        &account_id,
+                        &identity_key,
+                        &auth_message(&nonce, &d),
+                        &signature,
+                    )
+                    .is_ok()
+                });
+                if ok {
+                    let this = (account_id, device);
+                    account = Some(this.clone());
                     let _ = tx.send(Outgoing::Msg(ServerMsg::AuthOk)).await;
-                    for queued in relay.login(account_id, conn, tx.clone()) {
+                    for queued in relay.login(this, conn, tx.clone()) {
                         let _ = tx.send(Outgoing::Msg(queued)).await;
                     }
                     None
@@ -181,11 +220,40 @@ where
                     break;
                 }
             }
-            (None, ClientMsg::Ping) => Some(ServerMsg::Pong),
-            (None, _) => Some(ServerMsg::Error {
-                code: ErrorCode::Unauthorized,
-                reference: None,
-            }),
+            (_, ClientMsg::Ping) => Some(ServerMsg::Pong),
+            (
+                _,
+                ClientMsg::PutChunk {
+                    blob,
+                    index,
+                    total,
+                    data,
+                },
+            ) => {
+                let result = match (unb64_array::<16>(&blob), unb64(&data)) {
+                    (Some(id), Some(bytes)) => relay.blobs.put(id, index, total, bytes),
+                    _ => Err(ErrorCode::BadRequest),
+                };
+                Some(match result {
+                    Ok(()) => ServerMsg::ChunkStored { blob, index },
+                    Err(code) => ServerMsg::ChunkError { blob, index, code },
+                })
+            }
+            (_, ClientMsg::GetChunk { blob, index }) => {
+                let found = unb64_array::<16>(&blob).and_then(|id| relay.blobs.get(&id, index));
+                Some(match found {
+                    Some(bytes) => ServerMsg::Chunk {
+                        blob,
+                        index,
+                        data: b64(&bytes),
+                    },
+                    None => ServerMsg::ChunkError {
+                        blob,
+                        index,
+                        code: ErrorCode::NotFound,
+                    },
+                })
+            }
             (Some(_), ClientMsg::Auth { .. }) => Some(ServerMsg::Error {
                 code: ErrorCode::BadRequest,
                 reference: None,
@@ -197,7 +265,8 @@ where
                         .iter()
                         .chain(bundle.fallback_key.iter())
                         .all(|k| k.id.len() <= 64);
-                if keys_ok && verify_bundle(&me, &bundle).is_ok() {
+                let own_device = account.as_ref().is_some_and(|d| d.1 == bundle.curve_key);
+                if keys_ok && own_device && verify_bundle(&me, &bundle).is_ok() {
                     relay.publish(me, bundle);
                     None
                 } else {
@@ -207,14 +276,28 @@ where
                     })
                 }
             }
-            (Some(_), ClientMsg::FetchBundle { account_id }) => Some(ServerMsg::Bundle {
-                account_id,
-                bundle: relay.fetch(account_id),
-            }),
+            (_, ClientMsg::FetchBundle { account_id, known }) => {
+                if known.len() <= MAX_DEVICES * 2 {
+                    Some(ServerMsg::Bundle {
+                        account_id,
+                        bundles: relay.fetch(account_id, &known),
+                    })
+                } else {
+                    Some(ServerMsg::Error {
+                        code: ErrorCode::BadRequest,
+                        reference: None,
+                    })
+                }
+            }
+            (Some(me), ClientMsg::RemoveDevice { device }) => {
+                relay.remove_device(me, &device);
+                None
+            }
             (
-                Some(_),
+                _,
                 ClientMsg::Send {
                     to,
+                    device,
                     reference,
                     ciphertext,
                 },
@@ -225,7 +308,7 @@ where
                         reference: Some(reference),
                     })
                 } else {
-                    match relay.send(to, ciphertext) {
+                    match relay.send((to, device), ciphertext) {
                         Ok(()) => Some(ServerMsg::Accepted { reference }),
                         Err(code) => Some(ServerMsg::Error {
                             code,
@@ -234,9 +317,9 @@ where
                     }
                 }
             }
-            (Some(me), ClientMsg::Ack { ids }) => {
-                if ids.len() <= 1000 {
-                    relay.ack(me, &ids);
+            (Some(_), ClientMsg::Ack { ids }) => {
+                if let (true, Some(this)) = (ids.len() <= 1000, &account) {
+                    relay.ack(this, &ids);
                     None
                 } else {
                     Some(ServerMsg::Error {
@@ -245,9 +328,9 @@ where
                     })
                 }
             }
-            (Some(_), ClientMsg::Stream { to, data }) => {
+            (_, ClientMsg::Stream { to, device, data }) => {
                 if data.len() <= MAX_STREAM_DATA {
-                    relay.stream(to, data);
+                    relay.forward(&(to, device), ServerMsg::Stream { data });
                     None
                 } else {
                     Some(ServerMsg::Error {
@@ -256,7 +339,28 @@ where
                     })
                 }
             }
-            (Some(_), ClientMsg::Ping) => Some(ServerMsg::Pong),
+            (
+                _,
+                ClientMsg::Live {
+                    to,
+                    device,
+                    ciphertext,
+                },
+            ) => {
+                if ciphertext.len() <= MAX_CIPHERTEXT {
+                    relay.forward(&(to, device), ServerMsg::Live { ciphertext });
+                    None
+                } else {
+                    Some(ServerMsg::Error {
+                        code: ErrorCode::TooLarge,
+                        reference: None,
+                    })
+                }
+            }
+            (None, _) => Some(ServerMsg::Error {
+                code: ErrorCode::Unauthorized,
+                reference: None,
+            }),
         };
         if let Some(reply) = reply {
             if tx.send(Outgoing::Msg(reply)).await.is_err() {
@@ -265,8 +369,8 @@ where
         }
     }
 
-    if let Some(me) = account {
-        relay.logout(me, conn);
+    if let Some(this) = &account {
+        relay.logout(this, conn);
     }
     drop(tx);
     let _ = writer.await;

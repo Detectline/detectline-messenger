@@ -46,6 +46,10 @@ struct Args {
     /// Folder for the encrypted vault (default: the OS's local data folder).
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Make the panic key (Ctrl+X) quit the program instead of locking it.
+    #[arg(long)]
+    panic_exit: bool,
 }
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
@@ -103,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
     }));
 
     let mut terminal = setup()?;
-    let result = run(&mut terminal, cfg, data_dir).await;
+    let result = run(&mut terminal, cfg, data_dir, args.panic_exit).await;
     let _ = terminal.clear();
     restore();
     result
@@ -124,12 +128,18 @@ fn is_local(relay: &str) -> bool {
     host == "localhost" || host == "::1" || host.starts_with("127.") || host.ends_with(".localhost")
 }
 
-async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+async fn run(
+    terminal: &mut Term,
+    cfg: NetConfig,
+    data_dir: Option<PathBuf>,
+    panic_exit: bool,
+) -> anyhow::Result<()> {
     let mut ui = Ui::new(cfg.relay.clone());
     let mut input = EventStream::new();
     let (event_tx, mut event_rx) = mpsc::channel(256);
     let mut outbox: Option<mpsc::Sender<dlm_proto::ClientMsg>> = None;
     let mut engine: Option<([u8; 16], CallEngine)> = None;
+    let mut net_task: Option<tokio::task::JoinHandle<()>> = None;
 
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
@@ -144,10 +154,27 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
             ev = input.next() => match ev {
                 Some(Ok(ev)) => match ui.handle(ev) {
                     Action::Quit => break,
+                    Action::Panic => {
+                        engine = None;
+                        outbox = None;
+                        if let Some(task) = net_task.take() {
+                            task.abort();
+                        }
+                        while event_rx.try_recv().is_ok() {}
+                        ui.lock();
+                        terminal.clear()?;
+                        if panic_exit {
+                            break;
+                        }
+                    }
                     Action::Login(key) => {
                         let identity = Arc::new(key.identity());
                         drop(key);
                         let vault = data_dir.as_deref().map(|d| Vault::new(d, &identity));
+                        if vault.as_ref().is_some_and(Vault::exists) {
+                            ui.screen = Screen::Unlock { identity, input: Default::default(), error: None };
+                            continue;
+                        }
                         let chat = match Chat::open(identity.clone(), vault) {
                             Ok(chat) => chat,
                             Err(e) => {
@@ -156,7 +183,33 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
                             }
                         };
                         let (tx, rx) = mpsc::channel(1024);
-                        net::spawn(cfg.clone(), identity, rx, event_tx.clone());
+                        net_task = Some(net::spawn(
+                            cfg.clone(),
+                            identity,
+                            chat.device(),
+                            rx,
+                            event_tx.clone(),
+                        ));
+                        outbox = Some(tx);
+                        ui.screen = Screen::Chat(Box::new(chat));
+                    }
+                    Action::Unlock(identity, passphrase) => {
+                        let vault = data_dir.as_deref().map(|d| Vault::new(d, &identity));
+                        let chat = match Chat::unlock(identity.clone(), vault, &passphrase) {
+                            Ok(chat) => chat,
+                            Err(e) => {
+                                ui.screen = Screen::Unlock { identity, input: Default::default(), error: Some(e.to_string()) };
+                                continue;
+                            }
+                        };
+                        let (tx, rx) = mpsc::channel(1024);
+                        net_task = Some(net::spawn(
+                            cfg.clone(),
+                            identity,
+                            chat.device(),
+                            rx,
+                            event_tx.clone(),
+                        ));
                         outbox = Some(tx);
                         ui.screen = Screen::Chat(Box::new(chat));
                     }
@@ -184,7 +237,12 @@ async fn run(terminal: &mut Term, cfg: NetConfig, data_dir: Option<PathBuf>) -> 
             if running != wanted.as_ref().map(|i| i.call_id) {
                 engine = None;
                 if let (Some(info), Some(tx)) = (wanted, &outbox) {
-                    match CallEngine::start(info.peer, info.media_key(), tx.clone()) {
+                    match CallEngine::start(
+                        info.peer,
+                        info.device.clone().unwrap_or_default(),
+                        info.media_key(),
+                        tx.clone(),
+                    ) {
                         Ok(e) => engine = Some((info.call_id, e)),
                         Err(e) => {
                             chat.notice = Some(format!("Audio failed: {e}"));
