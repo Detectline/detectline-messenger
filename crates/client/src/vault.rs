@@ -454,10 +454,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let identity = AccountKey::generate().identity();
         let vault = fresh(dir.path(), &identity, "");
-        vault.save(&identity, &data("bob")).unwrap();
+        vault
+            .save(&identity, &data("bob-the-unique-contact"))
+            .unwrap();
         let mut again = Vault::new(dir.path(), &identity);
         let loaded = again.unlock(&identity, "").unwrap().unwrap();
-        assert_eq!(loaded.contacts[0].name, "bob");
+        assert_eq!(loaded.contacts[0].name, "bob-the-unique-contact");
         let name = vault
             .path()
             .file_name()
@@ -466,7 +468,7 @@ mod tests {
             .to_string();
         assert!(!name.contains(&identity.id.compact()));
         let raw = fs::read(vault.path()).unwrap();
-        assert!(!raw.windows(3).any(|w| w == b"bob"));
+        assert!(!raw.windows(22).any(|w| w == b"bob-the-unique-contact"));
         assert_eq!(raw.len(), HEADER_LEN + SLOTS * MIN_SLOT);
     }
 

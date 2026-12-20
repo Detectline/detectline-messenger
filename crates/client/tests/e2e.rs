@@ -485,3 +485,34 @@ async fn group_chat() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn replies_quote_the_message() {
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice_id, bob_id) = (alice.identity.id, bob.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit("dinner at eight?");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[1].chat, &alice_id) == ["dinner at eight?"]
+    })
+    .await;
+    bob.chat.select(0);
+    bob.chat.move_cursor(true);
+    bob.chat.submit("works for me");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[0].chat, &bob_id) == ["works for me"]
+    })
+    .await;
+    let line = alice.chat.lines[&bob_id].last().unwrap();
+    assert_eq!(line.reply.as_deref(), Some("You: dinner at eight?"));
+    let own = bob.chat.lines[&alice_id].last().unwrap();
+    assert_eq!(own.reply.as_deref(), Some("New contact: dinner at eight?"));
+}

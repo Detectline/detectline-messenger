@@ -41,6 +41,9 @@ pub enum Content {
         expires: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
+        /// The ID of the message this one answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
     },
     Voice {
         clip: String,
@@ -106,6 +109,7 @@ impl Content {
             body: body.into(),
             expires: None,
             id: None,
+            reply_to: None,
         }
     }
 }
