@@ -31,7 +31,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase. `/decoy` sets up a second, harmless vault that opens with a different passphrase.
-- **Replies.** Press ↑ to pick a message and answer it; the reply shows a quote of what it answers.
+- **Replies and reactions.** Press ↑ to pick a message, then answer it or react with `/react 👍`.
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Panic key.** `Ctrl+X` wipes the screen, drops every message and key from memory, disconnects and locks the app in one keystroke.
@@ -133,38 +133,39 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ## Using the client
 
-| Key or command             | What it does                                                                                    |
-| -------------------------- | ----------------------------------------------------------------------------------------------- |
-| `Tab` / `Shift+Tab`        | Next / previous conversation                                                                    |
-| `Enter`                    | Send the message                                                                                |
-| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                             |
-| `/play`                    | Play the last voice message in the conversation                                                 |
-| `/group <name>`            | Start a group chat                                                                              |
-| `/invite <account ID>`     | Add someone to the open group                                                                   |
-| `/members` / `/leave`      | List the group's members / leave the group                                                      |
-| `/send <path>`             | Send a file (up to 25 MB)                                                                       |
-| `/save`                    | Download the last file in the conversation to `Downloads/Detectline`                            |
-| `/call` / `/answer`        | Call the open contact / answer an incoming call                                                 |
-| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w`           |
-| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                                    |
-| `/typing on\|off`          | Send typing indicators                                                                          |
-| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                               |
-| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                                    |
-| `/add <account ID> [name]` | Add a contact                                                                                   |
-| `/rename <name>`           | Rename the open contact                                                                         |
-| `/remove`                  | Remove the open contact and forget its session                                                  |
-| `/verify`                  | Show the safety number to compare with your contact                                             |
-| `/verified`                | Mark the open contact as verified after comparing the safety number                             |
-| `/devices`                 | List this account's other devices                                                               |
-| `/unlink <number>`         | Remove one of your devices from the relay                                                       |
-| `/id`                      | Show your account ID                                                                            |
-| `/clear`                   | Clear the open conversation from the screen                                                     |
-| `/passphrase`              | Set, change or remove the vault passphrase                                                      |
-| `/decoy`                   | Create a decoy vault that opens with a different passphrase                                     |
-| `/burn`                    | Delete your vault from this machine and quit                                                    |
-| `↑` / `↓`                  | With an empty message box: select a message. Type and press Enter to reply to it, Esc to cancel |
-| `Ctrl+X`                   | Panic key: wipe the screen and memory, disconnect and lock (or quit with `--panic-exit`)        |
-| `/quit` or `Ctrl+C`        | Quit                                                                                            |
+| Key or command             | What it does                                                                                                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`        | Next / previous conversation                                                                                                                                      |
+| `Enter`                    | Send the message                                                                                                                                                  |
+| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                                                                                               |
+| `/play`                    | Play the last voice message in the conversation                                                                                                                   |
+| `/group <name>`            | Start a group chat                                                                                                                                                |
+| `/invite <account ID>`     | Add someone to the open group                                                                                                                                     |
+| `/members` / `/leave`      | List the group's members / leave the group                                                                                                                        |
+| `/send <path>`             | Send a file (up to 25 MB)                                                                                                                                         |
+| `/save`                    | Download the last file in the conversation to `Downloads/Detectline`                                                                                              |
+| `/call` / `/answer`        | Call the open contact / answer an incoming call                                                                                                                   |
+| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w`                                                                             |
+| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                                                                                                      |
+| `/typing on\|off`          | Send typing indicators                                                                                                                                            |
+| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                                                                                                 |
+| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                                                                                                      |
+| `/add <account ID> [name]` | Add a contact                                                                                                                                                     |
+| `/rename <name>`           | Rename the open contact                                                                                                                                           |
+| `/remove`                  | Remove the open contact and forget its session                                                                                                                    |
+| `/verify`                  | Show the safety number to compare with your contact                                                                                                               |
+| `/verified`                | Mark the open contact as verified after comparing the safety number                                                                                               |
+| `/devices`                 | List this account's other devices                                                                                                                                 |
+| `/unlink <number>`         | Remove one of your devices from the relay                                                                                                                         |
+| `/id`                      | Show your account ID                                                                                                                                              |
+| `/clear`                   | Clear the open conversation from the screen                                                                                                                       |
+| `/passphrase`              | Set, change or remove the vault passphrase                                                                                                                        |
+| `/decoy`                   | Create a decoy vault that opens with a different passphrase                                                                                                       |
+| `/burn`                    | Delete your vault from this machine and quit                                                                                                                      |
+| `/react <emoji or name>`   | React to the selected message (or the last one you received). Names: `like` `love` `haha` `wow` `sad` `fire` `ok` `thanks`. The same reaction again takes it back |
+| `↑` / `↓`                  | With an empty message box: select a message. Type and press Enter to reply to it, Esc to cancel                                                                   |
+| `Ctrl+X`                   | Panic key: wipe the screen and memory, disconnect and lock (or quit with `--panic-exit`)                                                                          |
+| `/quit` or `Ctrl+C`        | Quit                                                                                                                                                              |
 
 **Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact adds a new device, the client tells you. Every device's keys are signed by the account's identity key, so one verification covers all of them.
 

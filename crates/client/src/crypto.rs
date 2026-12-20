@@ -68,6 +68,11 @@ pub enum Content {
     Read {
         ids: Vec<u64>,
     },
+    /// An emoji reaction to a message, or `None` to take it back.
+    React {
+        id: u64,
+        emoji: Option<String>,
+    },
     Typing,
     Timer {
         secs: Option<u32>,
