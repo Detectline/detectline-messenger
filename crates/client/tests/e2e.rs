@@ -516,3 +516,38 @@ async fn replies_quote_the_message() {
     let own = bob.chat.lines[&alice_id].last().unwrap();
     assert_eq!(own.reply.as_deref(), Some("New contact: dinner at eight?"));
 }
+
+#[tokio::test]
+async fn reactions_reach_the_other_side() {
+    let url = relay().await;
+    let alice = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let bob = Chat::open(Arc::new(AccountKey::generate().identity()), None).unwrap();
+    let (alice_id, bob_id) = (alice.identity.id, bob.identity.id);
+    let mut alice = Peer::start(&url, alice);
+    let mut bob = Peer::start(&url, bob);
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p.iter().all(|x| x.chat.status == Status::Online)
+    })
+    .await;
+    alice.chat.submit(&format!("/add {bob_id} Bob"));
+    alice.chat.submit("we shipped it");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        received(&p[1].chat, &alice_id) == ["we shipped it"]
+    })
+    .await;
+    bob.chat.select(0);
+    bob.chat.submit("/react fire");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[0].chat.lines[&bob_id]
+            .iter()
+            .any(|l| l.reactions == vec![(bob_id, "🔥".to_string())])
+    })
+    .await;
+    bob.chat.submit("/react fire");
+    pump_until(&mut [&mut alice, &mut bob], |p| {
+        p[0].chat.lines[&bob_id]
+            .iter()
+            .all(|l| l.reactions.is_empty())
+    })
+    .await;
+}

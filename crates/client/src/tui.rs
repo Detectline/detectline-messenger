@@ -558,6 +558,11 @@ impl Ui {
                     ])
                 }
             };
+            let mut line = line;
+            if !l.reactions.is_empty() {
+                line.spans
+                    .push(Span::raw(format!("  {}", reaction_summary(&l.reactions))));
+            }
             let selected = l.msg_id.is_some() && l.msg_id == chat.cursor;
             if selected {
                 selected_at = Some(lines.len());
@@ -894,6 +899,28 @@ fn draw_contacts(f: &mut Frame, chat: &Chat, area: Rect) {
         state.select(Some(chat.selected));
     }
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// "👍2 ❤️": each emoji once, with a count when more than one person used it.
+fn reaction_summary(reactions: &[(dlm_proto::AccountId, String)]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (_, e) in reactions {
+        match counts.iter_mut().find(|(x, _)| x == e) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((e, 1)),
+        }
+    }
+    counts
+        .iter()
+        .map(|(e, n)| {
+            if *n > 1 {
+                format!("{e}{n}")
+            } else {
+                e.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn text_of(l: &crate::app::Line) -> String {
