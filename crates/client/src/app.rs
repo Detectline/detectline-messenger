@@ -14,6 +14,39 @@ use dlm_proto::{AccountId, Bundle, ClientMsg, ErrorCode, ServerMsg};
 
 const DEVICE_REFRESH: Duration = Duration::from_secs(600);
 const CHUNK_WINDOW: usize = 8;
+const QUOTE_CHARS: usize = 40;
+
+pub const REACTIONS: [(&str, &str); 8] = [
+    ("like", "👍"),
+    ("love", "❤️"),
+    ("haha", "😂"),
+    ("wow", "😮"),
+    ("sad", "😢"),
+    ("fire", "🔥"),
+    ("ok", "👌"),
+    ("thanks", "🙏"),
+];
+
+/// A reaction name ("like") or an emoji typed or pasted as is.
+pub fn parse_reaction(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some((_, emoji)) = REACTIONS
+        .iter()
+        .find(|(name, _)| text.eq_ignore_ascii_case(name))
+    {
+        return Some((*emoji).to_string());
+    }
+    valid_emoji(text).then(|| text.to_string())
+}
+
+fn valid_emoji(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && text.chars().count() <= 8
+        && !text
+            .chars()
+            .any(|c| c.is_ascii() || c.is_control() || c.is_whitespace())
+}
 
 struct Upload {
     to: AccountId,
@@ -72,6 +105,7 @@ struct Shown {
     file: Option<Arc<FileInfo>>,
     expires: Option<u32>,
     id: Option<u64>,
+    reply_to: Option<u64>,
 }
 
 fn shown(content: Content) -> Option<Shown> {
@@ -81,10 +115,17 @@ fn shown(content: Content) -> Option<Shown> {
         file: None,
         expires,
         id,
+        reply_to: None,
     };
     Some(match content {
-        Content::Text { body, expires, id } => Shown {
+        Content::Text {
+            body,
+            expires,
+            id,
+            reply_to,
+        } => Shown {
             text: body,
+            reply_to,
             ..blank("", expires, id)
         },
         Content::Voice {
@@ -163,6 +204,10 @@ pub struct Line {
     pub from: Option<AccountId>,
     pub expires_at: Option<Instant>,
     pub msg_id: Option<u64>,
+    /// The message this one answers, as "Name: start of the text".
+    pub reply: Option<String>,
+    /// Who reacted with what.
+    pub reactions: Vec<(AccountId, String)>,
     reference: Option<u64>,
 }
 
@@ -247,6 +292,8 @@ pub struct Chat {
     pub voice_mask: VoiceMask,
     pub media_in: Vec<String>,
     pub settings: Settings,
+    /// The selected message in the open conversation, if any. Replies and reactions go to it.
+    pub cursor: Option<u64>,
     typing_until: HashMap<AccountId, Instant>,
     typing_sent: HashMap<AccountId, Instant>,
     heard: HashMap<AccountId, Instant>,
@@ -308,6 +355,7 @@ impl Chat {
             voice_mask: VoiceMask::Off,
             media_in: Vec::new(),
             settings,
+            cursor: None,
             typing_until: HashMap::new(),
             typing_sent: HashMap::new(),
             heard: HashMap::new(),
@@ -399,6 +447,8 @@ impl Chat {
             from: None,
             expires_at: None,
             msg_id: None,
+            reply: None,
+            reactions: Vec::new(),
             reference: None,
         });
     }
@@ -413,6 +463,7 @@ impl Chat {
     pub fn select(&mut self, index: usize) {
         if index < self.contacts.len() {
             self.selected = index;
+            self.cursor = None;
             let id = self.contacts[index].id;
             self.unread.remove(&id);
             self.send_receipts(id);
@@ -691,8 +742,14 @@ impl Chat {
             } => self.on_group_update(self.identity.id, group, name, members),
             Content::GroupMessage { group, message } => {
                 if self.members_of(&group).is_some() {
-                    if let Some(m) = shown(*message) {
-                        self.push_line(group, LineKind::Sent, m, None);
+                    let me = self.identity.id;
+                    match *message {
+                        Content::React { id, emoji } => self.apply_reaction(group, me, id, emoji),
+                        other => {
+                            if let Some(m) = shown(other) {
+                                self.push_line(group, LineKind::Sent, m, None);
+                            }
+                        }
                     }
                 }
             }
@@ -712,6 +769,10 @@ impl Chat {
                             }
                         }
                     }
+                    Content::React { id, emoji } => {
+                        let me = self.identity.id;
+                        self.apply_reaction(to, me, id, emoji);
+                    }
                     other => {
                         if let Some(m) = shown(other) {
                             self.push_line(to, LineKind::Sent, m, None);
@@ -724,6 +785,7 @@ impl Chat {
     }
 
     fn push_line(&mut self, conv: AccountId, kind: LineKind, m: Shown, from: Option<AccountId>) {
+        let reply = m.reply_to.map(|id| self.quote(&conv, id));
         self.lines.entry(conv).or_default().push(Line {
             kind,
             text: m.text,
@@ -732,7 +794,9 @@ impl Chat {
             file: m.file,
             from,
             expires_at: expiry(m.expires),
-            msg_id: None,
+            msg_id: m.id,
+            reply,
+            reactions: Vec::new(),
             reference: None,
         });
     }
@@ -802,6 +866,7 @@ impl Chat {
                     }
                 }
             }
+            Content::React { id, emoji } => self.apply_reaction(from, from, id, emoji),
             Content::GroupUpdate {
                 group,
                 name,
@@ -809,7 +874,9 @@ impl Chat {
             } => self.on_group_update(from, group, name, members),
             Content::GroupMessage { group, message } => {
                 let member = self.members_of(&group).is_some_and(|m| m.contains(&from));
-                if let (true, Some(m)) = (member, shown(*message)) {
+                if let (true, Content::React { id, emoji }) = (member, &*message) {
+                    self.apply_reaction(group, from, *id, emoji.clone());
+                } else if let (true, Some(m)) = (member, shown(*message)) {
                     self.push_line(group, LineKind::Received, m, Some(from));
                     if self.current().map(|c| c.id) != Some(group) {
                         *self.unread.entry(group).or_default() += 1;
@@ -1156,12 +1223,115 @@ impl Chat {
 
     fn send_text(&mut self, to: AccountId, text: String) {
         let id = rand::random();
+        let reply_to = self.cursor.take();
         let content = Content::Text {
             body: text.clone(),
             expires: self.timer_of(&to),
             id: Some(id),
+            reply_to,
         };
         self.send_content(to, content, text, None, id);
+        if let Some(reply_to) = reply_to {
+            let quote = self.quote(&to, reply_to);
+            if let Some(line) = self.lines.get_mut(&to).and_then(|l| l.last_mut()) {
+                line.reply = Some(quote);
+            }
+        }
+    }
+
+    fn apply_reaction(&mut self, conv: AccountId, who: AccountId, id: u64, emoji: Option<String>) {
+        let emoji = emoji.filter(|e| valid_emoji(e));
+        let lines = self.lines.get_mut(&conv).into_iter().flatten();
+        if let Some(line) = lines.rev().find(|l| l.msg_id == Some(id)) {
+            line.reactions.retain(|(w, _)| *w != who);
+            if let Some(e) = emoji {
+                line.reactions.push((who, e));
+            }
+        }
+    }
+
+    fn cmd_react(&mut self, rest: &str) {
+        let Some(conv) = self.current().map(|c| c.id) else {
+            self.notice = Some("Open a conversation first.".into());
+            return;
+        };
+        let Some(emoji) = parse_reaction(rest) else {
+            let names: Vec<String> = REACTIONS.iter().map(|(n, e)| format!("{n} {e}")).collect();
+            self.notice = Some(format!(
+                "Usage: /react <emoji or name>. Names: {}",
+                names.join(", ")
+            ));
+            return;
+        };
+        let target = self.cursor.take().or_else(|| {
+            self.lines.get(&conv).and_then(|l| {
+                l.iter()
+                    .rev()
+                    .find(|l| l.kind == LineKind::Received)
+                    .and_then(|l| l.msg_id)
+            })
+        });
+        let Some(id) = target else {
+            self.notice = Some("Select a message with ↑ first.".into());
+            return;
+        };
+        let me = self.identity.id;
+        let already = self
+            .lines
+            .get(&conv)
+            .and_then(|l| l.iter().find(|l| l.msg_id == Some(id)))
+            .is_some_and(|l| l.reactions.iter().any(|(w, e)| *w == me && *e == emoji));
+        let emoji = (!already).then_some(emoji);
+        self.apply_reaction(conv, me, id, emoji.clone());
+        self.send_to_conversation(conv, 0, Content::React { id, emoji });
+    }
+
+    /// "Name: start of the text" for a message in a conversation, as shown above a reply.
+    pub fn quote(&self, conv: &AccountId, id: u64) -> String {
+        let found = self
+            .lines
+            .get(conv)
+            .and_then(|l| l.iter().rev().find(|l| l.msg_id == Some(id)));
+        let Some(line) = found else {
+            return "a message that's no longer here".into();
+        };
+        let who = match line.kind {
+            LineKind::Received => line
+                .from
+                .map(|f| self.display_name(&f))
+                .unwrap_or_else(|| self.name_of(conv)),
+            _ => "You".into(),
+        };
+        let text: String = line.text.chars().take(QUOTE_CHARS).collect();
+        let more = if line.text.chars().count() > QUOTE_CHARS {
+            "…"
+        } else {
+            ""
+        };
+        format!("{who}: {text}{more}")
+    }
+
+    /// Moves the selection through the open conversation's messages. Going down past the
+    /// newest one clears it.
+    pub fn move_cursor(&mut self, up: bool) {
+        let Some(conv) = self.current().map(|c| c.id) else {
+            return;
+        };
+        let ids: Vec<u64> = self
+            .lines
+            .get(&conv)
+            .into_iter()
+            .flatten()
+            .filter(|l| l.kind != LineKind::System)
+            .filter_map(|l| l.msg_id)
+            .collect();
+        let at = self.cursor.and_then(|c| ids.iter().position(|i| *i == c));
+        self.cursor = match (at, up) {
+            (None, true) => ids.last().copied(),
+            (None, false) => None,
+            (Some(i), true) => ids.get(i.saturating_sub(1)).copied(),
+            (Some(i), false) => ids.get(i + 1).copied(),
+        };
     }
 
     fn send_receipts(&mut self, from: AccountId) {
@@ -1256,6 +1426,8 @@ impl Chat {
             from: None,
             expires_at,
             msg_id: Some(msg_id),
+            reply: None,
+            reactions: Vec::new(),
             reference: Some(reference),
         });
         self.send_to_conversation(to, reference, content);
@@ -1316,6 +1488,7 @@ impl Chat {
             }
             "devices" => self.cmd_devices(),
             "send" | "file" => self.cmd_send(rest),
+            "react" => self.cmd_react(rest),
             "group" => self.cmd_group(rest),
             "invite" => self.cmd_invite(rest),
             "members" => self.cmd_members(),
@@ -1514,6 +1687,8 @@ impl Chat {
             from: None,
             expires_at: expiry(expires),
             msg_id: Some(id),
+            reply: None,
+            reactions: Vec::new(),
             reference: Some(line_ref),
         });
         let content = file_content(&info, expires, id);
@@ -2048,7 +2223,7 @@ impl Chat {
     }
 }
 
-pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /play (last voice message) · /send <path> (a file, up to 25 MB) · /save (the last file) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /group <name> · /invite <account ID> · /members · /leave · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
+pub const HELP: &str = "Commands: /add <account ID> [name] · /rename <name> · /remove · /verify · /verified · /timer off|5m|1h|1d (disappearing messages) · /receipts on|off · /typing on|off · /passphrase (protect the vault) · /decoy (a second vault for another passphrase) · /react <emoji or name> (the selected or last message) · /play (last voice message) · /send <path> (a file, up to 25 MB) · /save (the last file) · /call · /answer · /hangup · /mute · /voicemask off|deep|high|robot · /group <name> · /invite <account ID> · /members · /leave · /devices · /unlink <n> · /id · /clear · /burn (delete this account's vault and quit) · /quit. ↑/↓ with an empty message box selects a message; type and press Enter to reply to it. Ctrl+R records a voice message, Ctrl+R again sends it, Esc cancels. Ctrl+X is the panic key: it wipes everything from the screen and memory and locks the app. Tab switches conversations.";
 
 pub const MAX_GROUP: usize = 50;
 
@@ -2294,5 +2469,65 @@ mod tests {
         c.select(c.contact_index(&group).unwrap());
         c.submit("/call");
         assert!(c.notice.as_deref().unwrap().contains("one to one"));
+    }
+
+    #[test]
+    fn selecting_and_replying() {
+        let mut c = chat();
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} bob"));
+        c.submit("first");
+        c.submit("second");
+        c.move_cursor(false);
+        assert_eq!(c.cursor, None);
+        c.move_cursor(true);
+        c.move_cursor(true);
+        let first = c.lines[&other]
+            .iter()
+            .find(|l| l.text == "first")
+            .unwrap()
+            .msg_id;
+        assert_eq!(c.cursor, first);
+        c.move_cursor(true);
+        assert_eq!(c.cursor, first);
+        c.submit("an answer");
+        assert_eq!(c.cursor, None);
+        let line = c.lines[&other].last().unwrap();
+        assert_eq!(line.reply.as_deref(), Some("You: first"));
+        let sent: Vec<_> = c.pending[&other].iter().map(|(_, m)| m.clone()).collect();
+        assert!(sent.iter().any(|m| matches!(
+            m,
+            Content::Text { body, reply_to: Some(_), .. } if body == "an answer"
+        )));
+        c.move_cursor(true);
+        c.move_cursor(false);
+        assert_eq!(c.cursor, None);
+    }
+
+    #[test]
+    fn reaction_names_and_emoji() {
+        assert_eq!(parse_reaction("like").as_deref(), Some("👍"));
+        assert_eq!(parse_reaction(" FIRE ").as_deref(), Some("🔥"));
+        assert_eq!(parse_reaction("🦀").as_deref(), Some("🦀"));
+        assert_eq!(parse_reaction("hello"), None);
+        assert_eq!(parse_reaction(""), None);
+        assert_eq!(parse_reaction("🦀🦀🦀🦀🦀🦀🦀🦀🦀"), None);
+    }
+
+    #[test]
+    fn reacting_toggles() {
+        let mut c = chat();
+        let other = AccountKey::generate().identity().id;
+        c.submit(&format!("/add {other} bob"));
+        c.submit("hello");
+        c.move_cursor(true);
+        c.submit("/react love");
+        let me = c.identity.id;
+        assert_eq!(c.lines[&other][1].reactions, vec![(me, "❤️".to_string())]);
+        c.move_cursor(true);
+        c.submit("/react love");
+        assert!(c.lines[&other][1].reactions.is_empty());
+        c.submit("/react nonsense");
+        assert!(c.notice.as_deref().unwrap().starts_with("Usage"));
     }
 }

@@ -21,6 +21,10 @@
 
 <br>
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Two terminals: Alice and Bob chat, reply, react with emoji and turn on disappearing messages" width="100%">
+</p>
+
 ## Why
 
 Most messengers know who you are before you send a word: a phone number, an email, a contact list. Detectline Messenger starts from the other end. It asks for nothing, keeps nothing it doesn't have to, and is built so that the server couldn't read your messages even if it wanted to.
@@ -31,6 +35,7 @@ Most messengers know who you are before you send a word: a phone number, an emai
 - **Forward secrecy.** Every message moves the ratchet forward. A key stolen tomorrow doesn't open what you sent today.
 - **The server forgets.** The relay keeps everything in memory. Nothing is written to disk, no IP addresses are logged, and undelivered messages expire after 72 hours.
 - **Nothing readable on your disk.** Message history is never written to disk. Your keys and contacts live in one encrypted vault file, or nowhere at all with `--ephemeral`. `/passphrase` adds a second lock: the vault then needs your account key and the passphrase. `/decoy` sets up a second, harmless vault that opens with a different passphrase.
+- **Replies and reactions.** Press ↑ to pick a message, then answer it or react with `/react 👍`.
 - **Disappearing messages.** `/timer 1h` makes new messages in a conversation vanish from both screens after an hour.
 - **Read receipts and typing indicators.** On by default, encrypted like messages, and each can be turned off with `/receipts off` and `/typing off`.
 - **Panic key.** `Ctrl+X` wipes the screen, drops every message and key from memory, disconnects and locks the app in one keystroke.
@@ -45,15 +50,25 @@ Most messengers know who you are before you send a word: a phone number, an emai
 
 ## Get started
 
-### Download
+### Install
 
-Every release has ready-made binaries of `dlm` and `dlm-relay` for Linux (x86_64, aarch64), macOS (Apple silicon, Intel) and Windows on the [releases page](https://github.com/Detectline/detectline-messenger/releases). Unpack the archive for your system and you're ready.
-
-Check what you downloaded against `SHA256SUMS` on the same page:
+Linux and macOS:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing
+curl -fsSL https://raw.githubusercontent.com/Detectline/detectline-messenger/main/install.sh | sh
 ```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Detectline/detectline-messenger/main/install.ps1 | iex
+```
+
+The script downloads the latest release for your system, checks it against the release's `SHA256SUMS`, and installs `dlm` and `dlm-relay` into your user folder (`~/.local/bin`, or `%LOCALAPPDATA%\Programs\dlm` on Windows). It needs no admin rights. Set `DLM_VERSION=v0.2.0` to pick a release or `DLM_INSTALL_DIR` to pick the folder. Read [`install.sh`](install.sh) or [`install.ps1`](install.ps1) first if you'd rather not pipe a script into your shell.
+
+With Rust installed, `cargo install --git https://github.com/Detectline/detectline-messenger --locked dlm` works too.
+
+You can also download the archives yourself from the [releases page](https://github.com/Detectline/detectline-messenger/releases) and check them with `sha256sum -c SHA256SUMS --ignore-missing`. To check that a release was built from this source code, see [Reproducible builds](#reproducible-builds).
 
 ### Build from source
 
@@ -132,37 +147,39 @@ With `--ephemeral` nothing is written to disk. Sessions and contacts are gone wh
 
 ## Using the client
 
-| Key or command             | What it does                                                                             |
-| -------------------------- | ---------------------------------------------------------------------------------------- |
-| `Tab` / `Shift+Tab`        | Next / previous conversation                                                             |
-| `Enter`                    | Send the message                                                                         |
-| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                      |
-| `/play`                    | Play the last voice message in the conversation                                          |
-| `/group <name>`            | Start a group chat                                                                       |
-| `/invite <account ID>`     | Add someone to the open group                                                            |
-| `/members` / `/leave`      | List the group's members / leave the group                                               |
-| `/send <path>`             | Send a file (up to 25 MB)                                                                |
-| `/save`                    | Download the last file in the conversation to `Downloads/Detectline`                     |
-| `/call` / `/answer`        | Call the open contact / answer an incoming call                                          |
-| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w`    |
-| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                             |
-| `/typing on\|off`          | Send typing indicators                                                                   |
-| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                        |
-| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                             |
-| `/add <account ID> [name]` | Add a contact                                                                            |
-| `/rename <name>`           | Rename the open contact                                                                  |
-| `/remove`                  | Remove the open contact and forget its session                                           |
-| `/verify`                  | Show the safety number to compare with your contact                                      |
-| `/verified`                | Mark the open contact as verified after comparing the safety number                      |
-| `/devices`                 | List this account's other devices                                                        |
-| `/unlink <number>`         | Remove one of your devices from the relay                                                |
-| `/id`                      | Show your account ID                                                                     |
-| `/clear`                   | Clear the open conversation from the screen                                              |
-| `/passphrase`              | Set, change or remove the vault passphrase                                               |
-| `/decoy`                   | Create a decoy vault that opens with a different passphrase                              |
-| `/burn`                    | Delete your vault from this machine and quit                                             |
-| `Ctrl+X`                   | Panic key: wipe the screen and memory, disconnect and lock (or quit with `--panic-exit`) |
-| `/quit` or `Ctrl+C`        | Quit                                                                                     |
+| Key or command             | What it does                                                                                                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Tab` / `Shift+Tab`        | Next / previous conversation                                                                                                                                      |
+| `Enter`                    | Send the message                                                                                                                                                  |
+| `Ctrl+R`                   | Start recording a voice message; press again to send, `Esc` cancels                                                                                               |
+| `/play`                    | Play the last voice message in the conversation                                                                                                                   |
+| `/group <name>`            | Start a group chat                                                                                                                                                |
+| `/invite <account ID>`     | Add someone to the open group                                                                                                                                     |
+| `/members` / `/leave`      | List the group's members / leave the group                                                                                                                        |
+| `/send <path>`             | Send a file (up to 25 MB)                                                                                                                                         |
+| `/save`                    | Download the last file in the conversation to `Downloads/Detectline`                                                                                              |
+| `/call` / `/answer`        | Call the open contact / answer an incoming call                                                                                                                   |
+| `/timer <time>`            | Disappearing messages for the open conversation: `off`, `30s`, `5m`, `1h`, `1d`, `1w`                                                                             |
+| `/receipts on\|off`        | Send read receipts (✓✓ when your contact has read a message)                                                                                                      |
+| `/typing on\|off`          | Send typing indicators                                                                                                                                            |
+| `/voicemask <mask>`        | Mask your voice: `off`, `deep`, `high` or `robot`                                                                                                                 |
+| `/hangup` / `/mute`        | End or decline a call / mute your microphone                                                                                                                      |
+| `/add <account ID> [name]` | Add a contact                                                                                                                                                     |
+| `/rename <name>`           | Rename the open contact                                                                                                                                           |
+| `/remove`                  | Remove the open contact and forget its session                                                                                                                    |
+| `/verify`                  | Show the safety number to compare with your contact                                                                                                               |
+| `/verified`                | Mark the open contact as verified after comparing the safety number                                                                                               |
+| `/devices`                 | List this account's other devices                                                                                                                                 |
+| `/unlink <number>`         | Remove one of your devices from the relay                                                                                                                         |
+| `/id`                      | Show your account ID                                                                                                                                              |
+| `/clear`                   | Clear the open conversation from the screen                                                                                                                       |
+| `/passphrase`              | Set, change or remove the vault passphrase                                                                                                                        |
+| `/decoy`                   | Create a decoy vault that opens with a different passphrase                                                                                                       |
+| `/burn`                    | Delete your vault from this machine and quit                                                                                                                      |
+| `/react <emoji or name>`   | React to the selected message (or the last one you received). Names: `like` `love` `haha` `wow` `sad` `fire` `ok` `thanks`. The same reaction again takes it back |
+| `↑` / `↓`                  | With an empty message box: select a message. Type and press Enter to reply to it, Esc to cancel                                                                   |
+| `Ctrl+X`                   | Panic key: wipe the screen and memory, disconnect and lock (or quit with `--panic-exit`)                                                                          |
+| `/quit` or `Ctrl+C`        | Quit                                                                                                                                                              |
 
 **Verify your contacts.** Open the conversation and run `/verify`. You and your contact each see the same 60-digit safety number. Compare it in person or over a channel you already trust, then run `/verified`. An account ID is derived from its identity key, so the same ID always means the same key; verifying confirms you got the right ID from the right person. When a contact adds a new device, the client tells you. Every device's keys are signed by the account's identity key, so one verification covers all of them.
 
@@ -294,15 +311,20 @@ scripts/reproduce.sh
 
 It prints the SHA-256 of the archive it built. It should match the line for your platform in the release's `SHA256SUMS`. The macOS and Windows builds use the same script and toolchain, but their linkers and archive tools don't guarantee identical output yet.
 
+## Protocol
+
+[PROTOCOL.md](PROTOCOL.md) describes the wire protocol, the cryptography and the vault format in enough detail to review the design or write another client.
+
 ## Project layout
 
-| Path                | What it is                                                                     |
-| ------------------- | ------------------------------------------------------------------------------ |
-| `crates/proto`      | Wire protocol shared by the client and the relay: frames, padding, account IDs |
-| `crates/relay`      | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
-| `crates/client`     | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
-| `crates/nym-bridge` | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
-| `scripts`           | Release build and the script to reproduce it                                   |
+| Path                        | What it is                                                                     |
+| --------------------------- | ------------------------------------------------------------------------------ |
+| `crates/proto`              | Wire protocol shared by the client and the relay: frames, padding, account IDs |
+| `crates/relay`              | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
+| `crates/client`             | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
+| `crates/nym-bridge`         | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
+| `scripts`                   | Release build and the script to reproduce it                                   |
+| `install.sh`, `install.ps1` | One-command install from the latest release                                    |
 
 Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
 

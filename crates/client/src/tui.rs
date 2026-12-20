@@ -22,6 +22,7 @@ const ACCENT_2: Color = Color::Rgb(224, 128, 214);
 const MUTED: Color = Color::Rgb(128, 128, 150);
 const DANGER: Color = Color::Rgb(248, 113, 113);
 const OK: Color = Color::Rgb(74, 222, 128);
+const SELECTED: Color = Color::Rgb(45, 40, 70);
 
 pub enum Screen {
     Welcome {
@@ -302,7 +303,13 @@ impl Ui {
                 KeyCode::Backspace => {
                     self.input.pop();
                 }
+                KeyCode::Esc if chat.cursor.is_some() => chat.cursor = None,
                 KeyCode::Esc => self.input.clear(),
+                KeyCode::Up if self.input.is_empty() => {
+                    chat.move_cursor(true);
+                    self.scroll = 0;
+                }
+                KeyCode::Down if self.input.is_empty() => chat.move_cursor(false),
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.input.clear()
                 }
@@ -402,9 +409,10 @@ impl Ui {
         draw_contacts(f, chat, cols[0]);
         self.draw_messages(f, chat, cols[1]);
 
-        let title = match chat.current() {
-            Some(c) => format!(" To {} ", c.name),
-            None => " /add <account ID> <name> to start ".into(),
+        let title = match (chat.current(), chat.cursor) {
+            (Some(c), Some(id)) => format!(" Reply to {} · Esc cancel ", chat.quote(&c.id, id)),
+            (Some(c), None) => format!(" To {} ", c.name),
+            (None, _) => " /add <account ID> <name> to start ".into(),
         };
         let input = Paragraph::new(self.input.as_str())
             .block(frame_block(&title))
@@ -437,7 +445,7 @@ impl Ui {
             }
             (None, Some(n)) => Line::from(Span::styled(n.as_str(), Style::new().fg(ACCENT_2))),
             (None, None) => Line::from(Span::styled(
-                "Enter send · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+X panic · Ctrl+C quit",
+                "Enter send · ↑ select · Ctrl+R voice · Tab switch · PgUp/PgDn scroll · /help · Ctrl+X panic · Ctrl+C quit",
                 Style::new().fg(MUTED),
             )),
         };
@@ -488,7 +496,14 @@ impl Ui {
         };
         let title = format!(" {}{}{}{} ", contact.name, mark, timer, typing);
         let mut lines = Vec::new();
+        let mut selected_at = None;
         for l in chat.lines.get(&contact.id).into_iter().flatten() {
+            if let Some(quote) = &l.reply {
+                lines.push(Line::from(Span::styled(
+                    format!("      ↪ {quote}"),
+                    Style::new().fg(MUTED),
+                )));
+            }
             let time = Span::styled(format!("{} ", l.time), Style::new().fg(MUTED));
             let line = match l.kind {
                 LineKind::System => Line::from(vec![
@@ -543,7 +558,20 @@ impl Ui {
                     ])
                 }
             };
-            lines.push(line);
+            let mut line = line;
+            if !l.reactions.is_empty() {
+                line.spans
+                    .push(Span::raw(format!("  {}", reaction_summary(&l.reactions))));
+            }
+            let selected = l.msg_id.is_some() && l.msg_id == chat.cursor;
+            if selected {
+                selected_at = Some(lines.len());
+            }
+            lines.push(if selected {
+                line.style(Style::new().bg(SELECTED))
+            } else {
+                line
+            });
         }
         let inner_w = area.width.saturating_sub(2).max(1) as usize;
         let inner_h = area.height.saturating_sub(2) as usize;
@@ -552,7 +580,18 @@ impl Ui {
             .map(|l| l.width().max(1).div_ceil(inner_w))
             .sum();
         let max_scroll = total.saturating_sub(inner_h);
-        let offset = max_scroll.saturating_sub(self.scroll.min(max_scroll));
+        let mut offset = max_scroll.saturating_sub(self.scroll.min(max_scroll));
+        if let Some(at) = selected_at {
+            let row: usize = lines[..at]
+                .iter()
+                .map(|l| l.width().max(1).div_ceil(inner_w))
+                .sum();
+            if row < offset {
+                offset = row;
+            } else if row >= offset + inner_h {
+                offset = (row + 1).saturating_sub(inner_h);
+            }
+        }
         let para = Paragraph::new(lines)
             .block(frame_block(&title))
             .wrap(Wrap { trim: false })
@@ -860,6 +899,28 @@ fn draw_contacts(f: &mut Frame, chat: &Chat, area: Rect) {
         state.select(Some(chat.selected));
     }
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// "👍2 ❤️": each emoji once, with a count when more than one person used it.
+fn reaction_summary(reactions: &[(dlm_proto::AccountId, String)]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (_, e) in reactions {
+        match counts.iter_mut().find(|(x, _)| x == e) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((e, 1)),
+        }
+    }
+    counts
+        .iter()
+        .map(|(e, n)| {
+            if *n > 1 {
+                format!("{e}{n}")
+            } else {
+                e.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn text_of(l: &crate::app::Line) -> String {
