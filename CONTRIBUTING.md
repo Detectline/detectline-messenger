@@ -49,7 +49,7 @@ cargo test
 ## Writing the pull request
 
 - A short imperative title: "Pad relay errors to the frame size".
-- In the description: what changed, why, how you tested it, and whether it changes the wire protocol or the vault format.
+- In the description: what changed, why, how you tested it, and whether it changes the wire protocol or the vault format. If it does, update [PROTOCOL.md](PROTOCOL.md) in the same pull request.
 - Code, comments, commit messages and UI text are in English.
 
 ## Releases
