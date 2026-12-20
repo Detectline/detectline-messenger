@@ -307,6 +307,10 @@ scripts/reproduce.sh
 
 It prints the SHA-256 of the archive it built. It should match the line for your platform in the release's `SHA256SUMS`. The macOS and Windows builds use the same script and toolchain, but their linkers and archive tools don't guarantee identical output yet.
 
+## Protocol
+
+[PROTOCOL.md](PROTOCOL.md) describes the wire protocol, the cryptography and the vault format in enough detail to review the design or write another client.
+
 ## Project layout
 
 | Path                        | What it is                                                                     |
