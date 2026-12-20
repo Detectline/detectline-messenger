@@ -46,15 +46,25 @@ Most messengers know who you are before you send a word: a phone number, an emai
 
 ## Get started
 
-### Download
+### Install
 
-Every release has ready-made binaries of `dlm` and `dlm-relay` for Linux (x86_64, aarch64), macOS (Apple silicon, Intel) and Windows on the [releases page](https://github.com/Detectline/detectline-messenger/releases). Unpack the archive for your system and you're ready.
-
-Check what you downloaded against `SHA256SUMS` on the same page:
+Linux and macOS:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing
+curl -fsSL https://raw.githubusercontent.com/Detectline/detectline-messenger/main/install.sh | sh
 ```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Detectline/detectline-messenger/main/install.ps1 | iex
+```
+
+The script downloads the latest release for your system, checks it against the release's `SHA256SUMS`, and installs `dlm` and `dlm-relay` into your user folder (`~/.local/bin`, or `%LOCALAPPDATA%\Programs\dlm` on Windows). It needs no admin rights. Set `DLM_VERSION=v0.2.0` to pick a release or `DLM_INSTALL_DIR` to pick the folder. Read [`install.sh`](install.sh) or [`install.ps1`](install.ps1) first if you'd rather not pipe a script into your shell.
+
+With Rust installed, `cargo install --git https://github.com/Detectline/detectline-messenger --locked dlm` works too.
+
+You can also download the archives yourself from the [releases page](https://github.com/Detectline/detectline-messenger/releases) and check them with `sha256sum -c SHA256SUMS --ignore-missing`. To check that a release was built from this source code, see [Reproducible builds](#reproducible-builds).
 
 ### Build from source
 
@@ -299,13 +309,14 @@ It prints the SHA-256 of the archive it built. It should match the line for your
 
 ## Project layout
 
-| Path                | What it is                                                                     |
-| ------------------- | ------------------------------------------------------------------------------ |
-| `crates/proto`      | Wire protocol shared by the client and the relay: frames, padding, account IDs |
-| `crates/relay`      | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
-| `crates/client`     | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
-| `crates/nym-bridge` | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
-| `scripts`           | Release build and the script to reproduce it                                   |
+| Path                        | What it is                                                                     |
+| --------------------------- | ------------------------------------------------------------------------------ |
+| `crates/proto`              | Wire protocol shared by the client and the relay: frames, padding, account IDs |
+| `crates/relay`              | `dlm-relay`, the in-memory relay server (Tokio, WebSocket)                     |
+| `crates/client`             | `dlm`, the terminal client (ratatui, crossterm, vodozemac)                     |
+| `crates/nym-bridge`         | `dlm-nym`, a local SOCKS5 bridge into the Nym mixnet (built separately)        |
+| `scripts`                   | Release build and the script to reproduce it                                   |
+| `install.sh`, `install.ps1` | One-command install from the latest release                                    |
 
 Built with [ratatui](https://ratatui.rs), [Tokio](https://tokio.rs), [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite), [vodozemac](https://github.com/matrix-org/vodozemac), [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and [RustCrypto](https://github.com/RustCrypto).
 
