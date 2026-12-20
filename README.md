@@ -21,6 +21,10 @@
 
 <br>
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Two terminals: Alice and Bob chat, reply, react with emoji and turn on disappearing messages" width="100%">
+</p>
+
 ## Why
 
 Most messengers know who you are before you send a word: a phone number, an email, a contact list. Detectline Messenger starts from the other end. It asks for nothing, keeps nothing it doesn't have to, and is built so that the server couldn't read your messages even if it wanted to.
