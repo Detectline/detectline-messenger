@@ -46,7 +46,7 @@ jobs:
             target: aarch64-apple-darwin
           - name: macos-x86_64
             target: x86_64-apple-darwin
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
